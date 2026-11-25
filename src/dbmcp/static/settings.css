@@ -34,7 +34,8 @@
 
 /* 分组的分区条：八个 tab 平铺成一行读不出关系，按「偏好 / 能力 / 资源 / 系统」分组，
    组间一根发丝竖线。分组本身就是信息。 */
-.set-nav{display:flex;align-items:center;gap:3px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;
+.set-nav{display:flex;align-items:center;gap:3px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-right:36px;
+  -webkit-mask-image:linear-gradient(to right,black calc(100% - 36px),transparent);mask-image:linear-gradient(to right,black calc(100% - 36px),transparent);
   border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:22px}
 .set-nav::-webkit-scrollbar{display:none}
 .set-nav .grp{display:flex;gap:3px;flex:none}

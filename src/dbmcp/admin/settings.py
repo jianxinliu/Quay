@@ -548,7 +548,7 @@ def _settings_info_body(service: "DbmService", req: "Request") -> str:
               if value and value != "（未配置）" else "")
         nt = f"<span class='muted' style='margin-left:8px'>{_esc(note)}</span>" if note else ""
         return (f"<tr><td class='ik'>{_esc(label)}</td>"
-                f"<td class='iv'><code>{_esc(value)}</code>{cp}{nt}</td></tr>")
+                f"<td class='iv'><code>{_esc(value).replace('/', '/<wbr>')}</code>{cp}{nt}</td></tr>")
 
     analysis_root = getattr(getattr(service, "analysis", None), "root", None)
     data_dir = analysis_root.parent if analysis_root is not None else None
@@ -595,7 +595,7 @@ def _settings_info_body(service: "DbmService", req: "Request") -> str:
            ".info-tbl td{padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}"
            ".info-tbl tr:last-child td{border-bottom:none}"
            ".info-tbl td.ik{color:var(--muted);white-space:nowrap;width:290px}"
-           ".info-tbl td.iv code{background:var(--paper);padding:2px 6px;border-radius:5px;word-break:break-all}"
+           ".info-tbl td.iv code{background:var(--paper);padding:2px 6px;border-radius:5px;word-break:normal;overflow-wrap:anywhere}"
            ".ic-copy{margin-left:8px;background:none;border:1px solid var(--border);color:var(--faint);"
            "border-radius:5px;cursor:pointer;padding:1px 6px;font-size:12px}"
            ".ic-copy:hover{color:var(--accent-ink);border-color:var(--accent)}"

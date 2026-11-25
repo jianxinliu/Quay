@@ -37,6 +37,7 @@ bash scripts/install-launchd.sh                         # macOS 常驻（幂等�
 
 - 代码在 `src/dbmcp/`，分层：`server.py`（MCP 接口）→ `service.py`（核心逻辑，与传输解耦、可直接单测）→ `engines.py` / `audit/`（分类器 + 审计日志）。新增工具时逻辑写在 service 层，server 层只做注册和 ToolError 转换。
 - **起临时服务做测试：必须换端口 + 换数据目录，绝不用 8100**。`8100` 是 launchd 正式实例、也是 Claude MCP 客户端连接的端口；在 8100 上另起测试服务会抢端口打断正式 MCP，且共用 `data/dbm.sqlite3` 会污染正式的设置/审计/审批数据。测试实例一律：`uv run dbm serve --port 8201 --data-dir /tmp/dbm-test-data`（端口任选非 8100，数据目录指到临时目录）。测完清理临时目录。浏览器 e2e 也连测试端口。
+- **本地开发预览不需要 token**：本机起的开发/预览实例直接访问，不要求登录 token（DBM_ADMIN_TOKEN 只约束正式实例）；做预览、截图、浏览器验证时别再去取 token 或走登录流程。
 
 ## 开发注意（操作规则）
 
