@@ -1247,6 +1247,10 @@
       }
     },
     methods: {
+      isExample: function (w) {
+        // 内置示例统一以「示例 · 」开头（examples.py 播种），列表页据此给一行使用提示
+        return typeof w.name === "string" && w.name.indexOf("示例 · ") === 0;
+      },
       fmtTime: fmtTime,
       refresh: function () {
         var self = this;
@@ -1794,6 +1798,10 @@
       +   '</div>'
       // ---- 流程 tab ----
       + '<div v-if="route.view===\'list\'">'
+      +   '<div v-if="wfs.some(isExample)" class="wf-tip">'
+      +     '内置示例已预装：点开任意一条，用上方「▶ 运行」直接看结果；'
+      +     '把节点改成自己的连接和 SQL 就能复用这套结构。'
+      +   '</div>'
       +   '<div v-if="err" class="wf-err">{{ err }}</div>'
       +   '<div v-if="!wfs.length && !loading" class="wf-empty">还没有流程。点右上「＋ 新建流程」创建。</div>'
       +   '<div class="wf-cards">'

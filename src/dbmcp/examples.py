@@ -1,12 +1,18 @@
-"""内置示例：首次启动播种一个示例库与一条示例流程，让新装实例开箱就有东西可点。
+"""内置示例：首次启动播种示例库、示例文件与几条示例流程，让新装实例开箱就有东西可点。
 
 - **示例库** `data/demo/shop.sqlite3`（customers / orders 两张表，两百来条订单，
-  固定随机种子、每次生成内容相同）——示例配置里的 `demo/shop` 连接指向它，
-  README 首屏截图跑的就是这个库。
-- **示例流程**「渠道ROI分析」覆盖全部七类节点：
-  两个取数（orders / users，同库不同查询）+ 一个文件源（渠道投放成本 CSV）
-  → 过滤（只留已支付）→ JOIN（订单×用户）→ 聚合（按渠道汇总收入）
-  → 自由 SQL（联成本表算 ROI）→ 输出（按 ROI 排序），结果默认以柱状图呈现。
+  固定随机种子、每次生成内容相同；另含 quotes / trades 两张小表供 ASOF 示例用）。
+- **示例文件** `data/demo/channel_cost.csv`（渠道投放成本）与
+  `data/demo/parts/*.parquet`（订单分片，演示「目录/通配」导入）。
+- **示例工作区** `data/analysis/demo.duckdb`（`sales_daily` 宽表 + 指向分片的
+  `orders_all` 视图）——切到该连接即可右键「数据画像」、导出 Parquet。
+- **示例流程**四类，覆盖全部 18 类节点。数据源一律用预装的 CSV/Parquet 文件节点，
+  不依赖任何数据库连接——刚装好的实例没有 `demo` 项目也能直接跑：
+  1. 「渠道ROI分析」：取数 ×2 + 文件源 → 过滤 → JOIN → 聚合 → SQL → 输出（柱状图）。
+  2. 「时序趋势与窗口」：取数 → SQL（字符串时间转 TIMESTAMP）→ 时序分桶 →
+     窗口累计 → 输出（折线图）。
+  3. 「时点关联（ASOF）」：取数 ×2 → ASOF JOIN（每笔成交匹配当时最近的报价）→ 输出。
+  4. 「数据画像与宽表」：文件源（目录）→ 质量画像 / 聚合 + 逆透视 / 抽样 → 三个输出。
 
 取数节点引用连接 `demo/shop`；换环境使用时在画布上点开取数节点改成自己的连接即可——
 模板价值在于结构。
@@ -14,15 +20,23 @@
 
 from __future__ import annotations
 
+import csv
 import random
 import sqlite3
 from pathlib import Path
 
 EXAMPLE_NAME = "示例 · 渠道ROI分析"
+TS_EXAMPLE_NAME = "示例 · 时序趋势与窗口"
+ASOF_EXAMPLE_NAME = "示例 · 时点关联（ASOF）"
+PROFILE_EXAMPLE_NAME = "示例 · 数据画像与宽表"
+EXAMPLE_NAMES = (EXAMPLE_NAME, TS_EXAMPLE_NAME, ASOF_EXAMPLE_NAME, PROFILE_EXAMPLE_NAME)
+
 EXAMPLE_WORKSPACE = "ws1"
-EXAMPLE_CONN = "demo/shop"                 # 与 config/connections.example.yaml 里的示例连接一致
+EXAMPLE_CONN = "demo/shop"                 # 示例连接（可选）：流程本身用文件节点，不依赖它
 EXAMPLE_CSV_REL = "demo/channel_cost.csv"  # 相对 data 目录
 DEMO_DB_REL = "demo/shop.sqlite3"          # 相对 data 目录
+DEMO_PARTS_REL = "demo/parts"              # 相对 data 目录：分片 Parquet（目录导入示例）
+DEMO_WS = "demo"                           # 示例分析工作区名
 
 # 渠道集合要与示例库 orders.channel 一致，否则 ROI 那步 JOIN 出来是空表
 CHANNELS = ("social", "paid_search", "referral", "email", "organic")
@@ -30,11 +44,16 @@ EXAMPLE_CSV = "channel,cost_total\n" + "".join(
     f"{ch},{cost}\n" for ch, cost in zip(CHANNELS, (3200, 2600, 900, 700, 400)))
 
 EXAMPLE_CHART = {"view": "chart", "type": "bar", "x": "channel", "y": "revenue", "agg": ""}
+TREND_CHART = {"view": "chart", "type": "line", "x": "ts", "y": "cum_revenue", "agg": ""}
 
 _DEMO_SEED = 20260716
 _DEMO_CUSTOMERS = 40
 _DEMO_ORDERS = 200
 _CITIES = ("Shanghai", "Beijing", "Shenzhen", "Hangzhou", "Chengdu", "Wuhan")
+
+# ASOF 示例用的行情数据：三个品种、十天的日报价与若干笔成交
+_QUOTE_SYMS = {"AAPL": 190.0, "MSFT": 420.0, "TSLA": 250.0}
+_QUOTE_DAYS = 10
 
 
 def _demo_rows(seed: int = _DEMO_SEED) -> tuple[list[tuple], list[tuple]]:
@@ -58,10 +77,66 @@ def _demo_rows(seed: int = _DEMO_SEED) -> tuple[list[tuple], list[tuple]]:
     return customers, orders
 
 
+def _market_rows(seed: int = _DEMO_SEED + 7) -> tuple[list[tuple], list[tuple]]:
+    """确定性的报价与成交：报价按天走，成交落在当天报价附近；ASOF 示例才能跑出可解释的结果。"""
+    rnd = random.Random(seed)
+    quotes: list[tuple] = []
+    prices: dict[str, list[float]] = {}
+    for sym, base in _QUOTE_SYMS.items():
+        px = base
+        series = []
+        for day in range(1, _QUOTE_DAYS + 1):
+            px = round(px * (1 + rnd.uniform(-0.02, 0.02)), 2)
+            series.append(px)
+            quotes.append((sym, f"2026-07-{day:02d} 09:30:00", px))
+        prices[sym] = series
+    trades: list[tuple] = []
+    tid = 1
+    for sym, series in prices.items():
+        for day in range(1, _QUOTE_DAYS + 1):
+            for _ in range(2):
+                ts = f"2026-07-{day:02d} {rnd.randint(10, 15):02d}:{rnd.randint(0, 59):02d}:00"
+                px = round(series[day - 1] * (1 + rnd.uniform(-0.01, 0.01)), 2)
+                trades.append((tid, sym, ts, rnd.randint(1, 500), px))
+                tid += 1
+    return quotes, trades
+
+
+def _ensure_market_tables(path: Path) -> None:
+    """给示例库补上行情表（旧版本装过的库只有 customers/orders），空表才填数据。"""
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS quotes (
+                sym   TEXT NOT NULL,
+                ts    TEXT NOT NULL,
+                price REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trades (
+                id  INTEGER PRIMARY KEY,
+                sym TEXT NOT NULL,
+                ts  TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                px  REAL NOT NULL
+            );
+            """
+        )
+        quotes, trades = _market_rows()
+        if not conn.execute("SELECT count(*) FROM quotes").fetchone()[0]:
+            conn.executemany("INSERT INTO quotes VALUES (?,?,?)", quotes)
+        if not conn.execute("SELECT count(*) FROM trades").fetchone()[0]:
+            conn.executemany("INSERT INTO trades VALUES (?,?,?,?,?)", trades)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def seed_demo_db(data_dir: str | Path) -> Path:
-    """在 data 目录下生成示例 SQLite 库（已存在则不动），返回其路径。"""
+    """在 data 目录下生成示例 SQLite 库（已存在则补行情表），返回其路径。"""
     path = Path(data_dir) / DEMO_DB_REL
     if path.exists():
+        _ensure_market_tables(path)
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     customers, orders = _demo_rows()
@@ -95,18 +170,123 @@ def seed_demo_db(data_dir: str | Path) -> Path:
     finally:
         conn.close()
     tmp.replace(path)
+    _ensure_market_tables(path)
     return path
 
 
-def example_graph(csv_path: str) -> dict:
+def _write_csv(path: Path, header: list[str], rows: list[tuple]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def seed_demo_files(data_dir: str | Path) -> dict[str, Path]:
+    """把示例数据写成 CSV 文件：示例流程用文件节点读它们，不依赖任何数据库连接。
+
+    内容由固定种子生成，和示例库一致；已存在则不覆盖，用户改过的文件保留。
+    """
+    base = Path(data_dir) / "demo"
+    customers, orders = _demo_rows()
+    quotes, trades = _market_rows()
+    paths = {
+        "orders": base / "orders.csv",
+        "customers": base / "customers.csv",
+        "quotes": base / "quotes.csv",
+        "trades": base / "trades.csv",
+        "cost": base / EXAMPLE_CSV_REL.split("/", 1)[1],
+    }
+    specs = {
+        "orders": (["id", "uid", "channel", "amount", "status", "created_at"], orders),
+        "customers": (["id", "name", "city", "active", "created_at"], customers),
+        "quotes": (["sym", "ts", "price"], quotes),
+        "trades": (["id", "sym", "ts", "qty", "px"], trades),
+    }
+    for key, (header, rows) in specs.items():
+        if not paths[key].exists():
+            _write_csv(paths[key], header, rows)
+    if not paths["cost"].exists():
+        _write_csv(paths["cost"], ["channel", "cost_total"],
+                   list(zip(CHANNELS, (3200, 2600, 900, 700, 400))))
+    return paths
+
+
+def seed_demo_parts(data_dir: str | Path) -> Path | None:
+    """把示例订单切成两份 Parquet（`demo/parts/`），演示目录/通配导入；DuckDB 不可用则跳过。"""
+    parts = Path(data_dir) / DEMO_PARTS_REL
+    if parts.exists() and any(parts.glob("*.parquet")):
+        return parts
+    try:
+        import duckdb  # noqa: PLC0415  可选依赖
+    except ImportError:
+        return None
+    db_path = str((Path(data_dir) / DEMO_DB_REL).resolve()).replace("'", "''")
+    parts.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    try:
+        con.execute(f"ATTACH '{db_path}' AS s (TYPE SQLITE, READ_ONLY)")
+        for part, cond in (("part-01.parquet", "id % 2 = 1"), ("part-02.parquet", "id % 2 = 0")):
+            target = str((parts / part).resolve()).replace("'", "''")
+            con.execute(
+                f"COPY (SELECT * FROM s.orders WHERE {cond} ORDER BY id)"
+                f" TO '{target}' (FORMAT PARQUET)"
+            )
+    finally:
+        con.close()
+    return parts
+
+
+def seed_demo_workspace(analysis, data_dir: str | Path) -> bool:
+    """播种示例分析工作区（`data/analysis/demo.duckdb`）：一张宽表 + 一个指向分片的视图。
+
+    切到「⚗ demo · 分析工作区」就能右键「数据画像（SUMMARIZE）」、导出 Parquet，
+    不用先自己导数据。已存在同名工作区则不动。
+    """
+    if analysis is None:
+        return False
+    try:
+        import duckdb  # noqa: PLC0415  可选依赖
+    except ImportError:
+        return False
+    target = Path(analysis.root) / f"{DEMO_WS}.duckdb"
+    if target.exists():
+        return False
+    db_path = str((Path(data_dir) / DEMO_DB_REL).resolve()).replace("'", "''")
+    parts_glob = str((Path(data_dir) / DEMO_PARTS_REL / "*.parquet").resolve()).replace("'", "''")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(target))
+    try:
+        con.execute(f"ATTACH '{db_path}' AS s (TYPE SQLITE, READ_ONLY)")
+        con.execute(
+            """
+            CREATE TABLE sales_daily AS
+            SELECT CAST(created_at AS TIMESTAMP)::DATE AS day,
+                   channel,
+                   count(*) AS orders_n,
+                   round(sum(amount), 2) AS revenue,
+                   round(avg(amount), 2) AS avg_amount,
+                   max(amount) FILTER (WHERE status = 'refunded') AS refunded_max
+            FROM s.orders
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+            """
+        )
+        con.execute("DETACH s")
+        if (Path(data_dir) / DEMO_PARTS_REL).exists():
+            con.execute(f"CREATE VIEW orders_all AS SELECT * FROM read_parquet('{parts_glob}')")
+    finally:
+        con.close()
+    return True
+
+
+def example_graph(orders_path: str, users_path: str, csv_path: str) -> dict:
     return {
         "nodes": [
-            {"id": "n_src_orders", "type": "source", "name": "orders", "x": 30, "y": 40,
-             "cfg": {"conn": EXAMPLE_CONN, "sql": "SELECT * FROM orders",
-                     "limit": 100000}},
-            {"id": "n_src_users", "type": "source", "name": "users", "x": 30, "y": 150,
-             "cfg": {"conn": EXAMPLE_CONN,
-                     "sql": "SELECT id, name, active FROM customers", "limit": 10000}},
+            {"id": "n_src_orders", "type": "file", "name": "orders", "x": 30, "y": 40,
+             "cfg": {"path": orders_path}},
+            {"id": "n_src_users", "type": "file", "name": "users", "x": 30, "y": 150,
+             "cfg": {"path": users_path}},
             {"id": "n_cost", "type": "file", "name": "channel_cost", "x": 30, "y": 260,
              "cfg": {"path": csv_path}},
             {"id": "n_paid", "type": "filter", "name": "paid_orders", "x": 260, "y": 40,
@@ -140,25 +320,127 @@ def example_graph(csv_path: str) -> dict:
     }
 
 
-def seed_examples(workflows, data_dir: str | Path) -> bool:
-    """首次启动播种：示例库与示例 CSV 缺了就生成；workflow 表为空时写入示例流程。
+def timeseries_graph(orders_path: str) -> dict:
+    """时序分桶 + 窗口累计：订单按天/渠道汇总后，算每个渠道的累计收入。"""
+    return {
+        "nodes": [
+            {"id": "n_src", "type": "file", "name": "orders", "x": 30, "y": 40,
+             "cfg": {"path": orders_path}},
+            # 源库的 created_at 是文本，date_trunc 需要 TIMESTAMP；用 SQL 节点转一次类型
+            {"id": "n_ts", "type": "sql", "name": "orders_ts", "x": 260, "y": 40,
+             "cfg": {"sql": "SELECT id, channel, amount,"
+                            " CAST(created_at AS TIMESTAMP) AS ts FROM orders"}},
+            {"id": "n_daily", "type": "timeseries", "name": "daily", "x": 490, "y": 40,
+             "cfg": {"time_col": "ts", "grain": "day", "group": "channel",
+                     "aggs": "count(*) AS orders_n, round(sum(amount), 2) AS revenue"}},
+            {"id": "n_win", "type": "window", "name": "running", "x": 720, "y": 40,
+             "cfg": {"partition": "channel", "order_by": "ts",
+                     "exprs": "sum(revenue) AS cum_revenue"}},
+            {"id": "n_out", "type": "output", "name": "trend", "x": 950, "y": 40,
+             "cfg": {"order_by": "ts, channel", "limit": 500}},
+        ],
+        "edges": [
+            {"from": "n_src", "to": "n_ts", "port": "in"},
+            {"from": "n_ts", "to": "n_daily", "port": "in"},
+            {"from": "n_daily", "to": "n_win", "port": "in"},
+            {"from": "n_win", "to": "n_out", "port": "in"},
+        ],
+    }
+
+
+def asof_graph(trades_path: str, quotes_path: str) -> dict:
+    """ASOF JOIN：每笔成交匹配成交时刻之前最近的一条报价。
+
+    节点内 SQL 别名固定为 a（输入 1，事实表）与 b（输入 2，参照表）；
+    ON 的最后一个条件是范围比较（a 的时间 >= b 的时间），这是 DuckDB ASOF 的语法要求。
+    """
+    return {
+        "nodes": [
+            {"id": "n_trades", "type": "file", "name": "trades", "x": 30, "y": 40,
+             "cfg": {"path": trades_path}},
+            {"id": "n_quotes", "type": "file", "name": "quotes", "x": 30, "y": 160,
+             "cfg": {"path": quotes_path}},
+            {"id": "n_asof", "type": "asof_join", "name": "trade_with_quote", "x": 300, "y": 90,
+             "cfg": {"kind": "LEFT",
+                     "on": "a.sym = b.sym AND CAST(a.ts AS TIMESTAMP) >= CAST(b.ts AS TIMESTAMP)",
+                     "select": "a.sym, a.ts AS trade_ts, a.qty, a.px AS trade_px,"
+                               " b.price AS quote_px, b.ts AS quote_ts"}},
+            {"id": "n_out", "type": "output", "name": "matched", "x": 560, "y": 90,
+             "cfg": {"order_by": "trade_ts, sym", "limit": 200}},
+        ],
+        "edges": [
+            {"from": "n_trades", "to": "n_asof", "port": "in_1"},
+            {"from": "n_quotes", "to": "n_asof", "port": "in_2"},
+            {"from": "n_asof", "to": "n_out", "port": "in"},
+        ],
+    }
+
+
+def profile_graph(parts_path: str) -> dict:
+    """一个文件源（目录）分三路：质量画像、宽表逆透视、抽样。
+
+    文件节点指向 `demo/parts/` 目录：两个分片被当作一张视图读，说明多文件导入的用法。
+    """
+    return {
+        "nodes": [
+            {"id": "n_parts", "type": "file", "name": "orders_parts", "x": 30, "y": 160,
+             "cfg": {"path": parts_path}},
+            {"id": "n_q", "type": "quality", "name": "quality", "x": 280, "y": 40,
+             "cfg": {"cols": "id, uid, channel, amount, status, created_at"}},
+            {"id": "n_q_out", "type": "output", "name": "quality_report", "x": 520, "y": 40,
+             "cfg": {"order_by": "column_name", "limit": 100}},
+            {"id": "n_agg", "type": "aggregate", "name": "by_channel", "x": 280, "y": 160,
+             "cfg": {"group": "channel",
+                     "aggs": "count(*) AS orders_n, round(sum(amount), 2) AS revenue,"
+                             " round(avg(amount), 2) AS avg_amount"}},
+            {"id": "n_unp", "type": "unpivot", "name": "metrics_long", "x": 520, "y": 160,
+             "cfg": {"cols": "orders_n, revenue, avg_amount",
+                     "name_col": "metric", "value_col": "value"}},
+            {"id": "n_unp_out", "type": "output", "name": "metrics_report", "x": 760, "y": 160,
+             "cfg": {"order_by": "channel, metric", "limit": 100}},
+            {"id": "n_smp", "type": "sample", "name": "sample_20pct", "x": 280, "y": 280,
+             "cfg": {"mode": "percent", "value": 20, "method": "bernoulli"}},
+            {"id": "n_smp_out", "type": "output", "name": "sample_report", "x": 520, "y": 280,
+             "cfg": {"order_by": "id", "limit": 100}},
+        ],
+        "edges": [
+            {"from": "n_parts", "to": "n_q", "port": "in"},
+            {"from": "n_q", "to": "n_q_out", "port": "in"},
+            {"from": "n_parts", "to": "n_agg", "port": "in"},
+            {"from": "n_agg", "to": "n_unp", "port": "in"},
+            {"from": "n_unp", "to": "n_unp_out", "port": "in"},
+            {"from": "n_parts", "to": "n_smp", "port": "in"},
+            {"from": "n_smp", "to": "n_smp_out", "port": "in"},
+        ],
+    }
+
+
+def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
+    """首次启动播种：示例库 / CSV / 分片 / 示例工作区缺了就生成；workflow 表为空时写入示例流程。
 
     返回是否播种了示例流程。以「表为空」为条件而非按名判断：用户删除示例后重启
-    不会复活（除非删光了所有 workflow）。示例库/CSV 独立于流程始终补齐——示例配置里的
-    `demo/shop` 连接靠它才连得上。
+    不会复活（除非删光了所有 workflow）。数据文件独立于流程始终补齐。
     """
     seed_demo_db(data_dir)
-    csv_path = Path(data_dir) / EXAMPLE_CSV_REL
-    # 旧版播种的 CSV 是另一套渠道名（douyin/wechat…），与新示例库对不上会让 ROI 那步 JOIN 出空表；
-    # 只在它还是旧内容时重写，用户自己改过的不动
-    if not csv_path.exists() or "paid_search" not in csv_path.read_text(encoding="utf-8"):
-        csv_path.parent.mkdir(parents=True, exist_ok=True)
-        csv_path.write_text(EXAMPLE_CSV, encoding="utf-8")
+    files = seed_demo_files(data_dir)
+    parts = seed_demo_parts(data_dir)
+    seed_demo_workspace(analysis, data_dir)
+
     if workflows.list():
         return False
-    graph = example_graph(str(csv_path))
     from .workflows import compile_graph
-    sources = compile_graph(graph)["sources"]  # 顺带校验模板本身合法
-    workflows.save(EXAMPLE_NAME, EXAMPLE_WORKSPACE, "", sources,
-                   chart=EXAMPLE_CHART, graph=graph)
+
+    plans: list[tuple[str, dict, dict | None]] = [
+        (EXAMPLE_NAME,
+         example_graph(str(files["orders"]), str(files["customers"]), str(files["cost"])),
+         EXAMPLE_CHART),
+        (TS_EXAMPLE_NAME, timeseries_graph(str(files["orders"])), TREND_CHART),
+        (ASOF_EXAMPLE_NAME, asof_graph(str(files["trades"]), str(files["quotes"])), None),
+    ]
+    # 分片目录没生成（DuckDB 未安装）就不写依赖它的示例，免得新用户点开就跑挂
+    if parts is not None:
+        plans.append((PROFILE_EXAMPLE_NAME, profile_graph(str(parts)), None))
+    for name, graph, chart in plans:
+        sources = compile_graph(graph)["sources"]  # 顺带校验模板本身合法
+        workflows.save(name, EXAMPLE_WORKSPACE, "", sources, chart=chart, graph=graph)
     return True

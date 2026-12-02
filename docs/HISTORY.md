@@ -2,6 +2,15 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 内置示例流程与示例工作区（2026-12-02，分支 `main`）：
+  - **问题**：新增的 6 类节点只有按钮，用户不知道从哪下手；示例流程原先只有一条 ROI，且取数节点引用连接 `demo/shop`——已装好的实例配置里没有这个项目，点开就报「项目不存在」。
+  - **做法**（`examples.py`）：数据源从「连接取数」改成**文件节点读预装 CSV/Parquet**（`data/demo/{orders,customers,quotes,trades,channel_cost}.csv` + `parts/*.parquet`），任何环境零配置可跑。四条示例覆盖 18 类节点：ROI（取数/过滤/JOIN/聚合/SQL）、时序+窗口（SQL 里 `CAST(created_at AS TIMESTAMP)` 转类型，因为 timeseries 的 `time_col` 只接受列名）、ASOF（`on` 用 `a.`/`b.` 别名，末条件范围比较）、画像（file 目录 → quality/aggregate+unpivot/sample 三路输出）。
+  - **示例工作区**：`data/analysis/demo.duckdb`，`sales_daily`（`max(amount) FILTER (WHERE status='refunded')` 刻意制造 NULL 让画像有东西看）+ `orders_all` 视图（`read_parquet('parts/*.parquet')`）。`seed_examples(workflows, data_dir, analysis)` 多接一个 `AnalysisStore`，`__main__` 传入。
+  - **可发现性**：流程列表页顶部加 `.wf-tip` 提示（`wfs.some(isExample)`，示例名统一以「示例 · 」开头）。
+  - **踩坑 1**：`USING SAMPLE 20 PERCENT (system)` 对 200 行返回 0 行（system 按 1024 行块抽），示例改用 `bernoulli`。
+  - **踩坑 2**：`isExample` 先插进了 `wf-blueprint`/`wf-node-editor` 子组件的 methods，主组件模板引用未定义属性 → **整页渲染成 `<!---->`**（Vue 模板里访问不存在的成员会让组件渲染失败，不像 JS 那样只是 undefined）。教训：模板里新增的方法/计算属性，务必加到对应组件；prod 构建无警告，只能靠打开页面看。
+  - **验证**：零项目配置下四条流程全部 `ok=True`（ROI 5 行、时序 102 行、ASOF 60 行、画像 3 个输出）；`tests/test_analysis.py::test_seeded_advanced_examples_run` 钉住行数与 ASOF 语义；浏览器确认列表 4 张卡片 + 提示条、卡片「▶ 运行」状态变「成功」、详情画布正常。
+
 - [x] 分析工作区引擎能力：目录 glob 直读、SUMMARIZE 画像、Parquet/CSV 导出（2026-12-02，分支 `main`）：
   - **导入**（`analysis.py::AnalysisStore`）：`import_file(workspace, dataset, path, replace, record_spec)` 的 `path` 现在接受文件/目录/glob。`_resolve_files()` 把三种输入归一成一个 glob 模式：目录 → `dir/*`；含 `*?[` → 原样当 glob（`glob.glob(recursive=True)`）；否则必须是文件。0 个匹配报 `analysis.file_not_found`。
     - **单文件物化 TABLE、多文件建 VIEW**：分片（按天/按来源导出的 parquet）常被追加替换，视图跟着文件走才不用每次重新导入；单文件是「一次快照」语义，物化后源文件再改不影响已有结果。后缀集合 >1 报 `analysis.mixed_file_types`（`read_csv_auto` 与 `read_parquet` 不能混在一次 scan 里）。

@@ -29,6 +29,10 @@
   - 理由：连接串含密码且失败时会被 DuckDB 写进异常；postgres/mysql_scanner 需联网安装；暂无跨源场景。
   - 若将来要做，按 `ANALYSIS.md` P6 的形态：显式 `analysis_attach(workspace, project, connection, alias)`、reader 账号、READ_ONLY、别名冲突报错、异常文本自行脱敏。
 
+- [x] 2026-12-02（m00971）：预装示例，让人打开就会用
+  - 四条示例流程 + 示例工作区 + 预装 CSV/Parquet，全部文件节点取数，零配置可跑；
+  - 流程列表页提示条；文档写进 CHANGELOG / HISTORY / ANALYSIS「使用」段。
+
 ## 待办 / 进行中
 
 - （空）

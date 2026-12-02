@@ -1096,6 +1096,51 @@ class TestGraph:
         finally:
             svc.close()
 
+    def test_seeded_advanced_examples_run(self, tmp_path):
+        """新加三条示例必须开箱能跑：分别演示时序/窗口、ASOF 时点关联、质量/逆透视/抽样。"""
+        from dbmcp.approvals import ApprovalStore
+        from dbmcp.examples import (ASOF_EXAMPLE_NAME, PROFILE_EXAMPLE_NAME, TS_EXAMPLE_NAME,
+                                    seed_examples)
+        from dbmcp.workflows import WorkflowStore
+        # 不配任何项目/连接：示例流程读预装的 CSV/Parquet，必须零配置就能跑
+        cfg = AppConfig.model_validate({"projects": {}})
+        svc = DbmService(cfg, AuditStore(tmp_path / "a.sqlite3"),
+                         ApprovalStore(tmp_path / "a.sqlite3"))
+        svc.analysis = AnalysisStore(tmp_path / "analysis")
+        svc.workflows = WorkflowStore(tmp_path / "wf.sqlite3")
+        try:
+            assert seed_examples(svc.workflows, tmp_path, svc.analysis) is True
+            names = {w.name for w in svc.workflows.list()}
+            assert {TS_EXAMPLE_NAME, ASOF_EXAMPLE_NAME, PROFILE_EXAMPLE_NAME} <= names
+            assert (tmp_path / "demo" / "parts" / "part-01.parquet").exists()
+            assert (tmp_path / "analysis" / "demo.duckdb").exists()
+
+            ts = svc.workflow_run(TS_EXAMPLE_NAME, CALLER)
+            assert ts["ok"] is True, ts["steps"]
+            cols = ts["output"]["columns"]
+            assert {"ts", "channel", "cum_revenue"} <= set(cols)
+            ch_i, cum_i = cols.index("channel"), cols.index("cum_revenue")
+            last: dict[str, float] = {}
+            for r in ts["output"]["rows"]:  # 每个渠道的累计收入单调不减
+                assert r[cum_i] >= last.get(r[ch_i], float("-inf"))
+                last[r[ch_i]] = r[cum_i]
+
+            asof = svc.workflow_run(ASOF_EXAMPLE_NAME, CALLER)
+            assert asof["ok"] is True, asof["steps"]
+            a_cols = asof["output"]["columns"]
+            assert "quote_px" in a_cols and asof["output"]["row_count"] == 60
+            t_i, q_i = a_cols.index("trade_ts"), a_cols.index("quote_ts")
+            assert all(r[q_i] <= r[t_i] for r in asof["output"]["rows"])  # 匹配的是「之前」的报价
+
+            prof = svc.workflow_run(PROFILE_EXAMPLE_NAME, CALLER)
+            assert prof["ok"] is True, prof["steps"]
+            outs = {o["name"]: o for o in prof["outputs"]}
+            assert outs["quality_report"]["row_count"] == 6       # 六列各一行
+            assert outs["sample_report"]["row_count"] > 0         # 20% 抽样不空
+            assert outs["metrics_report"]["row_count"] == 5 * 3   # 五渠道 × 三指标
+        finally:
+            svc.close()
+
     def test_seed_examples(self, tmp_path):
         """首次启动播种内置示例；已有 workflow 或已播种过则不动。"""
         from dbmcp.examples import EXAMPLE_NAME, seed_examples
