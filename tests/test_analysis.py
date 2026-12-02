@@ -1141,6 +1141,22 @@ class TestGraph:
         finally:
             svc.close()
 
+    def test_seed_examples_upgrades_old_templates(self, tmp_path):
+        """旧版示例（取数节点引用 demo/shop 连接）应被新模板覆盖，缺的示例补齐。"""
+        from dbmcp.examples import EXAMPLE_NAMES, EXAMPLE_NAME, seed_examples
+        from dbmcp.workflows import WorkflowStore
+        store = WorkflowStore(tmp_path / "wf.sqlite3")
+        old = {"nodes": [{"id": "n1", "type": "source", "name": "orders",
+                          "cfg": {"conn": "demo/shop", "sql": "SELECT * FROM orders"}}],
+               "edges": []}
+        store.save(EXAMPLE_NAME, "ws1", "", [], graph=old)
+        assert seed_examples(store, tmp_path) is True
+        graph = store.get(EXAMPLE_NAME).graph
+        types = {n["type"] for n in graph["nodes"]}
+        assert "source" not in types and "file" in types  # 已换成文件节点
+        assert set(EXAMPLE_NAMES) <= {w.name for w in store.list()}
+        store.close()
+
     def test_seed_examples_fills_in_for_existing_install(self, tmp_path):
         """升级场景：库里已有用户流程但一条示例都没有，重启时应补装示例。"""
         from dbmcp.examples import EXAMPLE_NAMES, seed_examples

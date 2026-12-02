@@ -415,6 +415,15 @@ def profile_graph(parts_path: str) -> dict:
     }
 
 
+def _graph_uses_conn(graph: dict | None) -> bool:
+    """旧版示例的特征：节点里还有引用 `demo/shop` 连接的取数节点（新版一律用文件节点）。"""
+    for node in (graph or {}).get("nodes") or []:
+        cfg = node.get("cfg") or {}
+        if cfg.get("conn") == EXAMPLE_CONN:
+            return True
+    return False
+
+
 def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
     """首次启动播种：示例库 / CSV / 分片 / 示例工作区缺了就生成；workflow 表为空时写入示例流程。
 
@@ -426,10 +435,12 @@ def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
     parts = seed_demo_parts(data_dir)
     seed_demo_workspace(analysis, data_dir)
 
-    # 一条示例都没有才装：全新安装、以及从旧版本升级（库里已有用户流程）都能补上；
-    # 用户删掉个别示例不会被复活，删光示例则下次启动重装——示例本身就是可删的引导材料
+    # 何时安装/覆盖：库里一条示例都没有（全新安装或升级），或示例还是旧模板
+    # （数据源引用 demo/shop 连接，升级后跑不起来）。已是新版的示例不覆盖，
+    # 用户删掉的个别示例也不会复活——示例是可删的引导材料。
     existing = {w.name for w in workflows.list()}
-    if existing & set(EXAMPLE_NAMES):
+    stale = {n for n in existing & set(EXAMPLE_NAMES) if _graph_uses_conn(workflows.get(n).graph)}
+    if existing & set(EXAMPLE_NAMES) and not stale:
         return False
     from .workflows import compile_graph
 
