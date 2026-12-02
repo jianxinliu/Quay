@@ -206,6 +206,46 @@ class TestService:
         con.close()
         assert service.analysis_sql("ws_one", "SELECT count(*) FROM v", CALLER)["rows"][0][0] == 2
 
+    def test_import_xlsx_reads_first_sheet(self, service, tmp_path):
+        """Excel 走 DuckDB excel 扩展读第一个 sheet，物化成表（后续查询不再依赖扩展）。"""
+        from openpyxl import Workbook
+        book = Workbook()
+        first = book.active
+        first.title = "orders"
+        first.append(["uid", "channel", "amount"])
+        first.append([1, "app", 10.5])
+        first.append([2, "web", 20])
+        book.create_sheet("meta").append(["k", "v"])
+        path = tmp_path / "report.xlsx"
+        book.save(path)
+
+        out = service.analysis_import_file("ws_xlsx", "orders", str(path), CALLER)
+        assert out["rows"] == 2
+        ds = {d["name"]: d for d in service.analysis.list_datasets("ws_xlsx")}
+        assert ds["orders"]["type"] == "table"
+        head = service.analysis_sql("ws_xlsx", "SELECT * FROM orders", CALLER)
+        assert head["columns"] == ["uid", "channel", "amount"]
+        prov = {q["dataset"]: q for q in service.analysis.get_provenance("ws_xlsx")}
+        assert prov["orders"]["format"] == "xlsx" and prov["orders"]["kind"] == "file"
+        # 物化后无需 excel 扩展也能查
+        got = service.analysis_sql("ws_xlsx", "SELECT channel FROM orders ORDER BY uid", CALLER)
+        assert got["rows"] == [["app"], ["web"]]
+
+    def test_import_xlsx_rejects_multiple_files(self, service, tmp_path):
+        """xlsx 一次只导一份：多份列不一致时静默合并会埋错，直接拒绝。"""
+        from openpyxl import Workbook
+        d = tmp_path / "books"
+        d.mkdir()
+        for i in range(2):
+            book = Workbook()
+            book.active.append(["id"])
+            book.active.append([i])
+            book.save(d / f"b{i}.xlsx")
+        import pytest
+        with pytest.raises(Exception) as exc:
+            service.analysis_import_file("ws_xlsx2", "books", str(d), CALLER)
+        assert "Excel" in str(exc.value) or "xlsx" in str(exc.value).lower()
+
     def test_export_parquet_and_csv(self, service, tmp_path):
         import duckdb
         service.analysis_import("ws_exp", "u", "demo", "main", "SELECT * FROM users", CALLER)

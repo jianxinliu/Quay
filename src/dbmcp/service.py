@@ -1948,7 +1948,7 @@ class DbmService:
 
     # ---------- 流程画布：本地上传数据文件 ----------
     # 后缀白名单和 import_file 保持一致；上限只约束上传通道（本地已有文件不受限）
-    _UPLOAD_EXTS = (".csv", ".tsv", ".parquet", ".json", ".jsonl", ".ndjson")
+    _UPLOAD_EXTS = (".csv", ".tsv", ".parquet", ".json", ".jsonl", ".ndjson", ".xlsx")
     _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
     def _workflow_uploads_dir(self):

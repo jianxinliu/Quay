@@ -2,6 +2,14 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 文件节点支持 Excel（2026-12-02，分支 `main`）：
+  - DuckDB 读 xlsx 依赖 `excel` 扩展：`LOAD excel` 未安装时报 `IO Error: Extension "…/excel.duckdb_extension" not found`，需先 `INSTALL excel`（首次联网下载，之后是本地文件）。`_ensure_excel(con)` 先试 LOAD，失败再 INSTALL+LOAD，仍失败抛 `AnalysisError` 并带上原因（离线机器看得懂）。
+  - **xlsx 必须物化成表**：分析工作区每次操作都是短连接，VIEW 里内嵌 `read_xlsx` 在未 LOAD 扩展的新连接上会直接失败。因此 xlsx 走 TABLE 分支，导入后查询不再依赖扩展。
+  - **一次只导一份**：多份 Excel 的 sheet 列可能不一致，静默 UNION 会埋错，直接报「Excel 一次只能导入一份文件」。`read_xlsx` 默认取第一个 sheet，需要指定时可在 SQL 节点里自己写 `read_xlsx(path, sheet='…')`。
+  - 上传白名单（`service._UPLOAD_EXTS`）与前端 `accept` 同步加 `.xlsx`；文件面板加一行格式提示。
+  - 测试：`tests/test_analysis.py::test_import_xlsx_reads_first_sheet`（造两个 sheet，只读第一个；断言物化成 table、provenance `format=xlsx`、导入后不加载扩展也能查）、`::test_import_xlsx_rejects_multiple_files`、`tests/test_workflow_upload.py::TestUploadSource::test_accepts_xlsx_and_imports_it`（上传 5 KB xlsx 后交给分析工作区，行数正确）。浏览器实测：面板 `accept` 含 `.xlsx`、提示文案正确、「已上传」列出 `city.xlsx · 5.3 KB`，把路径指过去后上游列变为 `uid DOUBLE / channel VARCHAR / amount DOUBLE`。
+  - 全量 1411 passed。
+
 - [x] 画布取数体验：文件上传 + 复用、换流程清理、卡片待补提示（2026-12-02，分支 `main`）：
   - **文件节点上传**：`service.workflow_upload_source(filename, content)` 把上传内容落到 `<data_dir>/uploads/`，按 `sha256` 判定——同名同内容直接复用（`reused=true`），同名不同内容存成 `stem-<digest[:8]>.ext` 两份并存；`workflow_list_sources()` 列出可选项。后缀白名单与前端的 `accept` 一致（csv/tsv/parquet/json/jsonl/ndjson），单份上限 50 MB。
   - **上传通道不依赖 multipart**：`POST /admin/workflows/upload` 用 `await req.body()` 取原始字节、文件名放 `X-Filename`（URL 编码）头；前端 `fetch(url, {body: File})` 直接传，服务端零额外依赖。

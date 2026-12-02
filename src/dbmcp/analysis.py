@@ -32,8 +32,17 @@ register({
     ),
     "analysis.file_not_found": ("文件不存在: {path}", "File not found: {path}"),
     "analysis.unsupported_file_type": (
-        "不支持的文件类型 {suffix}（支持 csv/tsv/parquet/json/jsonl）",
-        "Unsupported file type {suffix} (supported: csv/tsv/parquet/json/jsonl)",
+        "不支持的文件类型 {suffix}（支持 csv/tsv/parquet/json/jsonl/xlsx）",
+        "Unsupported file type {suffix} (supported: csv/tsv/parquet/json/jsonl/xlsx)",
+    ),
+    "analysis.excel_single_file": (
+        "Excel 一次只能导入一份文件，请逐个导入",
+        "Excel files must be imported one at a time",
+    ),
+    "analysis.excel_unavailable": (
+        "读取 Excel 需要 DuckDB 的 excel 扩展，自动安装失败（首次需要联网）：{reason}",
+        "Reading Excel needs DuckDB's excel extension; auto-install failed (network required "
+        "the first time): {reason}",
     ),
     "analysis.dataset_not_found": ("数据集 {dataset} 不存在", "Dataset {dataset} does not exist"),
     "analysis.mixed_file_types": (
@@ -65,11 +74,26 @@ _READERS = {
     ".json": "read_json_auto",
     ".jsonl": "read_json_auto",
     ".ndjson": "read_json_auto",
+    ".xlsx": "read_xlsx",
 }
 
 
 class AnalysisError(Exception):
     """工作区操作失败。message 面向使用者/agent。"""
+
+
+def _ensure_excel(con) -> None:
+    """read_xlsx 依赖 DuckDB 的 excel 扩展：装好时 LOAD 只读本地文件，没装才联网 INSTALL。"""
+    try:
+        con.execute("LOAD excel")
+        return
+    except Exception:
+        pass  # 未安装才会失败，走下面的 INSTALL 分支
+    try:
+        con.execute("INSTALL excel")
+        con.execute("LOAD excel")
+    except Exception as exc:  # 离线或代理拦下载时给出可读原因
+        raise AnalysisError(t("analysis.excel_unavailable", reason=str(exc)[:200])) from exc
 
 
 def _valid_name(name: str, kind: str) -> str:
@@ -235,9 +259,14 @@ class AnalysisStore:
         # 目录/通配表达的是「一组文件」：即使当前只匹配到一个，也建视图，
         # 这样后续新增的分片不用重新导入就能被读进来。
         many = len(files) > 1 or pattern != str(files[0])
+        # xlsx 走扩展读取，物化成表后不依赖扩展；一次只处理一份，避免多份列不一致时静默合并
+        if suffix == ".xlsx" and many:
+            raise AnalysisError(t("analysis.excel_single_file"))
         target = pattern if many else str(files[0])
         con = self._connect(workspace, must_exist=False)
         try:
+            if suffix == ".xlsx":
+                _ensure_excel(con)
             if replace:
                 self._drop_any(con, dataset)
             if many:

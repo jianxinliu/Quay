@@ -157,7 +157,7 @@ function colsN(raw) {
 
   var TIP_COND = {
     source: "需要一条可用连接",
-    file: "需要填文件路径（相对 data/）",
+    file: "需要填文件路径或上传文件",
     join: "需要 2 个上游；ON 里的列两边都要有",
     asof_join: "需要 2 个上游：输入 1 事实表（a）、输入 2 参照表（b）",
     pivot: "需要 1 个上游，行/列/值三列都要选",
@@ -1138,8 +1138,9 @@ function colsN(raw) {
       +             '<button type="button" class="dg-btn sm" @click="$refs.pickFile.click()" '
       +               'title="上传本地文件到 data/uploads，上传后自动填路径">上传</button>'
       +           '</div></div>'
+      +         '<div class="wf-note">支持 CSV / TSV / Parquet / JSON / Excel；目录或通配表示一组文件</div>'
       +         '<input ref="pickFile" type="file" class="wf-file-hidden"'
-      +           ' accept=".csv,.tsv,.parquet,.json,.jsonl,.ndjson" @change="onPickFile">'
+      +           ' accept=".csv,.tsv,.parquet,.json,.jsonl,.ndjson,.xlsx" @change="onPickFile">'
       +         '<div v-if="uploading" class="wf-note">上传中…</div>'
       +         '<div v-if="upErr" class="wf-err">{{ upErr }}</div>'
       +         '<div v-if="uploads.length" class="row"><label>已上传</label>'

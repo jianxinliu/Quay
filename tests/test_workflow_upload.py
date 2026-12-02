@@ -1,19 +1,22 @@
 """画布「文件」节点的本地上传：service 落盘/复用 + 后台 HTTP 路由。"""
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
 from dbmcp.admin import mount_admin
+from dbmcp.analysis import AnalysisStore
 from dbmcp.approvals import ApprovalStore
 from dbmcp.audit.log import AuditStore
 from dbmcp.config import AppConfig
 from dbmcp.server import build_mcp
-from dbmcp.service import DbmService
+from dbmcp.service import CallerInfo, DbmService
 from dbmcp.workflows import WorkflowError
 
 TOKEN = "test-admin-token"
+CALLER = CallerInfo(agent="pytest/1.0", session_id="s1")
 
 
 @pytest.fixture
@@ -75,6 +78,24 @@ class TestUploadSource:
             svc.workflow_upload_source("id_rsa.csv.exe", b"MZ")
         with pytest.raises(WorkflowError, match="内容为空"):
             svc.workflow_upload_source("empty.csv", b"")
+
+    def test_accepts_xlsx_and_imports_it(self, client):
+        """上传 Excel 后可原样交给分析工作区导入（首 sheet 物化成表）。"""
+        import io
+
+        from openpyxl import Workbook
+
+        _tc, svc = client
+        svc.analysis = AnalysisStore(Path(svc.data_dir) / "analysis")
+        book = Workbook()
+        book.active.append(["id", "name"])
+        book.active.append([1, "alice"])
+        buf = io.BytesIO()
+        book.save(buf)
+        info = svc.workflow_upload_source("book.xlsx", buf.getvalue())
+        assert info["name"] == "book.xlsx" and info["path"].endswith(".xlsx")
+        out = svc.analysis_import_file("ws_up", "book", info["path"], CALLER)
+        assert out["rows"] == 1
 
     def test_rejects_oversize(self, client):
         _tc, svc = client
