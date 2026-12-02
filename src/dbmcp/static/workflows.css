@@ -543,7 +543,7 @@
 
 /* ---------- 底部固定运行结果面板 ---------- */
 .wf-run-panel {
-  position: absolute; left: 0; right: 0; bottom: 0; max-height: 320px;
+  position: absolute; left: 0; right: 0; bottom: 0; max-height: 62vh;
   background: var(--dg-panel); border-top: 2px solid var(--dg-accent);
   box-shadow: 0 -4px 12px rgba(0, 0, 0, .3);
   display: flex; flex-direction: column; z-index: 50;
@@ -723,3 +723,32 @@
 /* 面板里的勾选项（图表「显示数值」等） */
 .wf-chk { display: inline-flex; align-items: center; gap: 6px; color: var(--dg-muted); font-size: 12px; cursor: pointer; }
 .wf-chk input { accent-color: var(--dg-accent); }
+
+/* 顶栏组件分组 + 悬停说明 */
+.wf-bp-grp { display: flex; align-items: center; gap: 4px; margin-right: 10px; }
+.wf-bp-grp-t { color: var(--dg-faint); font-size: 10px; letter-spacing: .04em; padding: 0 2px; }
+.wf-bp-btn { position: relative; }
+.wf-bp-btn:hover::after {
+  content: attr(data-tip);
+  white-space: pre-line;
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 60;
+  background: var(--dg-panel-2, #26282b); color: var(--dg-text);
+  border: 1px solid var(--dg-border); border-radius: 6px;
+  padding: 6px 9px; font-size: 11px; line-height: 1.55; text-align: left;
+  width: max-content; max-width: 300px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .38);
+  pointer-events: none;
+}
+
+/* 抽屉里的用途/前置条件提示 */
+.wf-note { color: var(--dg-faint); font-size: 11px; line-height: 1.55; padding: 0 0 8px; }
+
+/* 拖线吸附：命中的输入口放大高亮 */
+.wf-fnode .port.wf-snap {
+  background: var(--dg-accent, #4c8bf5);
+  box-shadow: 0 0 0 4px rgba(76, 139, 245, .35);
+  transform: scale(1.6);
+}
+
+/* 运行结果面板里的图表 */
+.wf-run-panel-chart { height: 260px; flex: 0 0 260px; margin: 8px 10px; border: 1px solid var(--dg-border); border-radius: 6px; overflow: hidden; }

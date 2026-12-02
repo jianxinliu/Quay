@@ -95,6 +95,75 @@
     return node.y + NODE_H / 2;
   }
 
+  // 卡片宽 180px、10.5px 字号，文案控制在 12 个汉字以内才能整行显示
+  var NODE_ABOUT = {
+    source: "从连接取表或查询结果",
+    file: "读本地数据文件/目录",
+    filter: "按条件筛掉不需要的行",
+    join: "把两路输入按条件合并",
+    aggregate: "分组做计数/求和/平均",
+    sql: "写 SQL，引用上游节点",
+    output: "排序限行，出表或出图",
+    describe: "看数值列分布摘要",
+    distinct: "按列去重",
+    percentile: "算分位数（中位/P90）",
+    correlate: "算列间相关系数",
+    pivot: "行转列：取值摊成列",
+    window: "排名、累计、分组内序",
+    timeseries: "按时间粒度分桶聚合",
+    asof_join: "时点关联取最近一条",
+    unpivot: "列转行：宽表摊成长表",
+    quality: "逐列体检：空值/去重",
+    sample: "随机抽样看数据长相"
+  };
+
+  // 顶栏组件分组：按「数据 → 整理 → 合并 → 汇总 → 分析 → 出口」的上游到下游顺序排，
+  // 让人一眼看出一个流程从哪开始、到哪结束。
+  var PALETTE_GROUPS = [
+    { title: "数据", types: ["source", "file"] },
+    { title: "整理", types: ["filter", "distinct", "sample"] },
+    { title: "合并", types: ["join", "asof_join"] },
+    { title: "汇总", types: ["aggregate", "pivot", "unpivot", "timeseries"] },
+    { title: "分析", types: ["window", "describe", "percentile", "correlate", "quality"] },
+    { title: "出口", types: ["sql", "output"] }
+  ];
+
+  // 悬停提示的第二行：这类节点最常被问「这里该填什么」。
+  var TIP_HINT = {
+    source: "选项目/连接/表，也可以直接写一段查询",
+    file: "填 data/ 下的相对路径；写目录或 *.parquet 可匹配多个文件",
+    filter: "写 WHERE 表达式，如 amount > 100 AND status = 'paid'",
+    join: "选连接类型和 ON 条件；两表同名列可只写 ON id",
+    asof_join: "ON 的最后一个条件必须是 a.时间 >= b.时间",
+    aggregate: "一行一个「列 = 函数」，分组列单独填",
+    pivot: "填行维度、透视列、值列和聚合函数",
+    unpivot: "勾选要摊平的数值列，可改名称列/值列名",
+    timeseries: "粒度 second~year；时间列须已是 TIMESTAMP/DATE",
+    window: "一行一个表达式，可 AS 别名；CAST 请写成 ::",
+    distinct: "勾选参与去重的列；不勾则整行去重",
+    sample: "按行数或百分比抽；system 按块、bernoulli 按行",
+    describe: "自动挑数值列算 count/mean/std/分位",
+    percentile: "写「列:p1,p2」，如 amount:0.5,0.9",
+    correlate: "选两列以上，两两组合算 Pearson 系数",
+    quality: "勾列后逐列输出空值率、基数、最值",
+    sql: "上游节点名就是表名，如 SELECT * FROM 上游名",
+    output: "可指定排序与行数上限；图表在「配置」里开"
+  };
+
+  var TIP_COND = {
+    source: "需要一条可用连接",
+    file: "需要填文件路径（相对 data/）",
+    join: "需要 2 个上游；ON 里的列两边都要有",
+    asof_join: "需要 2 个上游：输入 1 事实表（a）、输入 2 参照表（b）",
+    pivot: "需要 1 个上游，行/列/值三列都要选",
+    unpivot: "需要 1 个上游，并勾选要摊平的列",
+    timeseries: "需要 1 个上游，时间列须是时间类型",
+    describe: "需要 1 个上游，且至少一列数值",
+    percentile: "需要 1 个上游，列须为数值",
+    correlate: "需要 1 个上游，至少两列数值",
+    quality: "需要 1 个上游，并勾选列"
+  };
+
   // ---------- 蓝图视图：SVG 画布组件 ----------
   var Blueprint = {
     name: "wf-blueprint",
@@ -103,17 +172,36 @@
     emits: ["update:graph", "open-node", "select-node", "run"],
     data: function () {
       return {
-        linkDraft: null       // 拉线中 {from, x, y}
+        linkDraft: null,      // 拉线中 {from, x, y}
+        snapTarget: null      // 拖线时吸附到的输入口 {node, port}，用于高亮
       };
     },
     computed: {
       sel: {
         get: function () { return this.selectedNodeId; },
         set: function (v) { this.$emit("select-node", v); }
-      }
+      },
+      paletteGroups: function () { return PALETTE_GROUPS; }
     },
     methods: {
       persist: function () { this.$emit("update:graph", this.graph); },
+      // 顶栏按钮上的短名：比 typeLabel 更短，19 个按钮才排得下
+      paletteLabel: function (t) {
+        return { source: "取数", file: "文件", filter: "过滤", distinct: "去重",
+                 sample: "采样", join: "JOIN", asof_join: "ASOF",
+                 aggregate: "聚合", pivot: "透视", unpivot: "逆透视",
+                 timeseries: "时序", window: "窗口", describe: "描述",
+                 percentile: "分位", correlate: "相关", quality: "质量",
+                 sql: "SQL", output: "输出" }[t] || t;
+      },
+      nodeTip: function (t) {
+        var about = this.nodeAbout(t);
+        var hint = TIP_HINT[t] ? "\n" + TIP_HINT[t] : "";
+        return about + hint + "\n前置：" + this.nodeCond(t);
+      },
+      nodeCond: function (t) {
+        return TIP_COND[t] || "需要 1 个上游";
+      },
       typeLabel: function (t) {
         return { source: "取数", file: "文件", filter: "过滤", join: "JOIN",
                  aggregate: "聚合", sql: "SQL", output: "输出",
@@ -122,27 +210,7 @@
                  timeseries: "时序", asof_join: "ASOF", unpivot: "逆透视",
                  quality: "质量", sample: "采样" }[t] || t;
       },
-      nodeAbout: function (t) {
-        // 卡片宽 180px、10.5px 字号，文案控制在 12 个汉字以内才能整行显示
-        return { source: "从连接取表或查询结果",
-                 file: "读本地数据文件/目录",
-                 filter: "按条件筛掉不需要的行",
-                 join: "把两路输入按条件合并",
-                 aggregate: "分组做计数/求和/平均",
-                 sql: "写 SQL，引用上游节点",
-                 output: "排序限行，出表或出图",
-                 describe: "看数值列分布摘要",
-                 distinct: "按列去重",
-                 percentile: "算分位数（中位/P90）",
-                 correlate: "算列间相关系数",
-                 pivot: "行转列：取值摊成列",
-                 window: "排名、累计、分组内序",
-                 timeseries: "按时间粒度分桶聚合",
-                 asof_join: "时点关联取最近一条",
-                 unpivot: "列转行：宽表摊成长表",
-                 quality: "逐列体检：空值/去重",
-                 sample: "随机抽样看数据长相" }[t] || "";
-      },
+      nodeAbout: function (t) { return NODE_ABOUT[t] || ""; },
       nodeDesc: function (n) {
         var c = n.cfg || {};
         if (n.type === "source") return c.conn ? c.conn + (c.sql ? " · " + c.sql : "") : "（选连接）";
@@ -291,12 +359,20 @@
         var self = this;
         var p = this.canvasXY(ev);
         this.linkDraft = { from: node.id, x: p.x, y: p.y };
+        this.snapTarget = null;
         function move(e2) {
-          if (self.linkDraft) { var q = self.canvasXY(e2); self.linkDraft.x = q.x; self.linkDraft.y = q.y; }
+          if (!self.linkDraft) return;
+          var q = self.canvasXY(e2);
+          self.linkDraft.x = q.x; self.linkDraft.y = q.y;
+          self.snapTarget = self.nearestInputPort(q.x, q.y, self.linkDraft.from);
         }
         function up() {
           window.removeEventListener("mousemove", move);
           window.removeEventListener("mouseup", up);
+          var d = self.linkDraft, hit = self.snapTarget;
+          self.snapTarget = null;
+          // 落在输入口上时 portUp 已经接过线；这里只在「松手位置附近有输入口」时兜底吸附
+          if (d && hit) { self.connect(d.from, hit.node, hit.port); return; }
           setTimeout(function () { self.linkDraft = null; }, 0);
         }
         window.addEventListener("mousemove", move);
@@ -306,12 +382,33 @@
       portUp: function (ev, node, port) {
         var d = this.linkDraft;
         if (!d || d.from === node.id) return;
+        this.snapTarget = null;
+        this.connect(d.from, node, port);
+      },
+      // 拖线松手时离最近输入口不到 SNAP_R 像素就自动接上，省得对准那几个像素
+      nearestInputPort: function (cx, cy, fromId) {
+        var SNAP_R = 46, best = null, bestD = SNAP_R, self = this;
+        (this.graph.nodes || []).forEach(function (n) {
+          if (n.id === fromId) return;
+          self.nodeInPorts(n).forEach(function (p) {
+            var dx = self.portX(n, p) - cx, dy = portY(n, p) - cy;
+            var d = Math.sqrt(dx * dx + dy * dy);
+            if (d < bestD) { bestD = d; best = { node: n, port: normalizePort(n, p) }; }
+          });
+        });
+        return best;
+      },
+      snapPort: function (n, p) {
+        var t = this.snapTarget;
+        return !!(t && t.node.id === n.id && normalizePort(n, p) === t.port);
+      },
+      connect: function (fromId, node, port) {
         var normalized = normalizePort(node, port);
         // 每个输入口只接一条
         this.graph.edges = (this.graph.edges || []).filter(function (e) {
           if (e.to !== node.id) return true;
           return normalizePort(node, e.port) !== normalized;
-        }).concat([{ from: d.from, to: node.id, port: normalized }]);
+        }).concat([{ from: fromId, to: node.id, port: normalized }]);
         this.linkDraft = null;
         this.persist();
       },
@@ -337,25 +434,11 @@
       '<div class="wf-blueprint">'
       // 顶栏
       + '<div class="wf-bp-bar" v-if="!readonly">'
-      +   '<button class="dg-btn" @click="addNode(\'source\')" title="从任意连接取数为数据集">＋取数</button>'
-      +   '<button class="dg-btn" @click="addNode(\'file\')" title="导入本地 CSV/Parquet/JSON（可为目录或通配）">＋文件</button>'
-      +   '<button class="dg-btn" @click="addNode(\'filter\')">＋过滤</button>'
-      +   '<button class="dg-btn" @click="addNode(\'join\')">＋JOIN</button>'
-      +   '<button class="dg-btn" @click="addNode(\'aggregate\')">＋聚合</button>'
-      +   '<button class="dg-btn" @click="addNode(\'distinct\')" title="去重">＋去重</button>'
-      +   '<button class="dg-btn" @click="addNode(\'describe\')" title="描述统计（count/mean/std/min/25%/50%/75%/max）">＋描述</button>'
-      +   '<button class="dg-btn" @click="addNode(\'percentile\')" title="分位数（quantile_cont）">＋分位</button>'
-      +   '<button class="dg-btn" @click="addNode(\'correlate\')" title="Pearson 相关系数（两两）">＋相关</button>'
-      +   '<button class="dg-btn" @click="addNode(\'pivot\')" title="透视表（DuckDB PIVOT）">＋透视</button>'
-      +   '<button class="dg-btn" @click="addNode(\'window\')" title="窗口函数：排名/累计/lag/lead，可加 QUALIFY">＋窗口</button>'
-      +   '<button class="dg-btn" @click="addNode(\'timeseries\')" title="按时间粒度聚合（date_trunc）">＋时序</button>'
-      +   '<button class="dg-btn" @click="addNode(\'asof_join\')" title="ASOF JOIN：为每条记录匹配「当时最新」的一条">＋ASOF</button>'
-      +   '<button class="dg-btn" @click="addNode(\'unpivot\')" title="宽表转长表（UNPIVOT）">＋逆透视</button>'
-      +   '<button class="dg-btn" @click="addNode(\'quality\')" title="数据质量画像：空值率/基数/最值">＋质量</button>'
-      +   '<button class="dg-btn" @click="addNode(\'sample\')" title="采样（行数/百分比）">＋采样</button>'
-      +   '<button class="dg-btn" @click="addNode(\'sql\')" title="自由 SQL（直接引用上游节点名）">＋SQL</button>'
-      +   '<button class="dg-btn" @click="addNode(\'output\')">＋输出</button>'
-      +   '<span class="wf-bp-hint">拖节点右缘圆点 → 下一节点左缘连线 · 点 ✕ 删连线 · 工作区 {{ (conn||"").split("/")[1] }}</span>'
+      +   '<div class="wf-bp-grp" v-for="g in paletteGroups" :key="g.title">'
+      +     '<span class="wf-bp-grp-t">{{ g.title }}</span>'
+      +     '<button v-for="t in g.types" :key="t" class="dg-btn wf-bp-btn" @click="addNode(t)" :data-tip="nodeTip(t)">＋{{ paletteLabel(t) }}</button>'
+      +   '</div>'
+      +   '<span class="wf-bp-hint">悬停看说明 · 拖右缘圆点到下一个节点，靠近输入口会自动吸附 · 工作区 {{ (conn||"").split("/")[1] }}</span>'
       + '</div>'
       // 主体：画布 + 侧栏
       + '<div class="wf-bp-body">'
@@ -382,6 +465,7 @@
       +       '<span v-if="!readonly" v-for="p in nodeInPorts(n)" :key="p" class="port pin"'
       +         ' :style="{top: (portY(n, p) - n.y - 5) + \'px\'}"'
       +         ' :title="portTitle(n, p)"'
+      +         ' :class="{\'wf-snap\': snapPort(n, p)}"'
       +         ' @mousedown.stop @mouseup="portUp($event, n, p)"></span>'
       +       '<span v-if="!readonly && hasOut(n)" class="port pout" title="拖到下一节点的输入口"'
       +         ' @mousedown="portDown($event, n)"></span>'
@@ -589,10 +673,24 @@
         });
         this.persist();
       },
+      nodeAbout: function (t) { return NODE_ABOUT[t] || ""; },
+      nodeCond: function (t) { return TIP_COND[t] || "需要 1 个上游"; },
+      // 文件路径失焦/回车：先落盘再读列，读列要等父组件的 graph 更新完
+      onFilePathChange: function () {
+        var self = this;
+        this.persist();
+        this.$nextTick(function () { self.loadUpstream(false); });
+      },
       loadUpstream: function (refresh) {
         var self = this;
         var n = this.node;
-        if (!n || n.type === "source" || n.type === "file") return;
+        if (!n || n.type === "source") return;
+        // 文件节点也要取上游列（下游要靠它选列），但没填路径时无可读取，
+        // 直接返回而不是报错——用户填完路径会触发 change 再来一次。
+        if (n.type === "file" && !String((n.cfg || {}).path || "").trim()) {
+          self.upstream = { loading: false, error: "", columns: [] };
+          return;
+        }
         self.upstream = { loading: true, error: "", columns: [] };
         apiPost(API + "/preview_columns", {
           workspace: self.workspace, graph: JSON.stringify(self.graph),
@@ -871,7 +969,8 @@
       // ============ 配置 tab ============
       +     '<div v-if="tab===\'form\'" class="wf-drawer-form">'
       // 上游列（非源节点）
-      +       '<div v-if="node.type !== \'source\' && node.type !== \'file\'" class="wf-mod-schema">'
+      +       '<div class="wf-note">{{ nodeAbout(node.type) }} · 前置：{{ nodeCond(node.type) }}</div>'
+      +       '<div v-if="node.type !== \'source\' && (node.type !== \'file\' || (node.cfg && node.cfg.path))" class="wf-mod-schema">'
       +         '<div class="wf-mod-schema-hd">'
       +           '<span>上游列</span>'
       +           '<button class="dg-btn sm" @click="loadUpstream(true)" title="强制重跑上游依赖，重新读列">↻ 刷新</button>'
@@ -955,8 +1054,9 @@
       // ---- file 节点 ----
       +       '<template v-else-if="node.type===\'file\'">'
       +         '<div class="row"><label>文件路径</label>'
-      +           '<input v-model="node.cfg.path" @change="persist" '
+      +           '<input v-model="node.cfg.path" @change="onFilePathChange" '
       +             'placeholder="/path/data.csv、/path/parts/ 或 /path/*.parquet"></div>'
+      +         '<div class="wf-note">填好后下面自动读列；下游节点就能直接选这里的列</div>'
       +       '</template>'
       // ---- filter 节点 ----
       +       '<template v-else-if="node.type===\'filter\'">'
@@ -1265,6 +1365,30 @@
         });
         opts.push({ value: "__new__", label: "＋ 新建工作区…" });
         return opts;
+      },
+      // 运行结果里第一张表就是主输出；找能和它的列对上的 output 图表配置，
+      // 让「跑完」直接出图，不用再点进节点预览。
+      runChartCfg: function () {
+        var t = this.runOutputTable, g = this.current && this.current.graph;
+        if (!t || !g || !t.columns) return null;
+        var cols = t.columns;
+        var outs = (g.nodes || []).filter(function (n) {
+          return n.type === "output" && n.cfg && n.cfg.chart && n.cfg.chart.type;
+        });
+        for (var i = 0; i < outs.length; i++) {
+          var c = outs[i].cfg.chart;
+          var need = [];
+          if (c.series && c.series.length) {
+            need.push(c.x);
+            c.series.forEach(function (x) { need.push(x.y || x); });
+          } else {
+            need.push(c.x, c.y);
+            if (c.y2) need.push(c.y2);
+          }
+          var ok = need.every(function (k) { return k && cols.indexOf(k) >= 0; });
+          if (ok) return c;
+        }
+        return null;
       },
       // 运行详情页的图染色：把这次运行的 steps 按 node id 映射成 ok/err
       runNodeStatus: function () {
@@ -1634,6 +1758,11 @@
               var bad = (r.steps || []).filter(function (s) { return !s.ok; })[0];
               self.runErr = (bad && bad.error) || r.error || "运行失败";
             }
+            // 结果主动呈现：把面板滚进视野，不用用户自己找
+            self.$nextTick(function () {
+              var el = self.$refs.runPanel;
+              if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            });
           });
         }, 500);
       },
@@ -1979,7 +2108,7 @@
       +     '</div>'
       // ============ 底部固定运行结果面板（蓝图视图下） ============
       +     '<div v-if="viewMode===\'blueprint\' && (runBusy || runSteps.length || runErr || runOutputTable)" '
-      +          'class="wf-run-panel">'
+      +          'class="wf-run-panel" ref="runPanel">'
       +       '<div class="wf-run-panel-hd">'
       +         '<span v-if="runBusy" class="wf-run-panel-status running">⟳ 运行中…</span>'
       +         '<span v-else-if="runErr" class="wf-run-panel-status err">✗ 失败</span>'
@@ -1998,6 +2127,9 @@
       +         '</span>'
       +       '</div>'
       +       '<div v-if="runErr" class="wf-run-panel-err">{{ runErr }}</div>'
+      +       '<div v-if="runChartCfg" class="wf-run-panel-chart">'
+      +         '<wf-chart :result="runOutputTable" :cfg="runChartCfg"></wf-chart>'
+      +       '</div>'
       +       '<div v-if="runOutputTable && runOutputTable.columns.length" class="wf-run-panel-tbl">'
       +         '<div class="wf-run-panel-tbl-hd">输出预览 · {{ runOutputTable.total }} 行</div>'
       +         '<div class="wf-mod-preview-tbl">'

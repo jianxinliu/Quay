@@ -2,6 +2,16 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 流程画布六项交互改造（2026-12-02，分支 `main`，`static/workflows.js` + `workflows.css`）：
+  - **组件分组**：模块级 `PALETTE_GROUPS`（数据 2 / 整理 3 / 合并 2 / 汇总 4 / 分析 5 / 出口 2），顶栏按组渲染组标签 + 按钮；`paletteLabel` 给短名（19 个按钮才排得下）。
+  - **悬停说明**：`nodeTip(t)` = `NODE_ABOUT[t]` + `TIP_HINT[t]` + `前置：TIP_COND[t]`，挂在 `:data-tip`，CSS `::after { content: attr(data-tip); white-space: pre-line }`。
+  - **打开即取列**：`loadUpstream` 去掉 `file` 的提前 return（no path 时静默返回），文件节点 input 改 `@change="onFilePathChange"`（persist 后 `$nextTick` 取列），抽屉里「上游列」对 file 放开。
+  - **前置条件**：抽屉顶部一行 `.wf-note`「用途 · 前置：…」，与悬停同源（`NODE_ABOUT` / `TIP_COND` 提升为模块级常量，画布与抽屉共用）。
+  - **连线吸附**：`nearestInputPort(cx, cy, fromId)` 在 46px 内找最近输入口，拖动时写入 `snapTarget` 供 `snapPort(n,p)` 高亮（`.wf-snap`），松手 `connect()` 兜底建边；`portUp` 与吸附共用 `connect`（保持「一个输入口只接一条」的语义）。
+  - **结果主动呈现**：`pollJob` 完成后 `$nextTick` 把 `ref="runPanel"` 滚进视野；`runChartCfg` computed 从 output 节点挑能和 `runOutputTable.columns` 对上的 `cfg.chart`，面板内嵌 `<wf-chart>`；面板 `max-height` 320px→62vh，图表 260px。
+  - 踩坑：tooltip 一开始写死深色底 `#25262a` + `var(--dg-text)`，浅色主题下深字配深底变成**空白黑框**；且 `--dg-line` 这个变量名根本不存在（项目用 `--dg-border`）。改成 `var(--dg-panel-2)` + `var(--dg-border)` 后两主题都正常。
+  - 验证：分组 6 组 18 按钮、tooltip 三行、抽屉前置条件、file 节点自动显示 `uid/step/ts` 列、拖到输入口 26px 处松手边数 3→4 且 `.wf-snap` 高亮、运行后漏斗图 + 预览表自动呈现；全量 1399 passed。
+
 - [x] 三条业务向示例（2026-12-02，分支 `main`）：
   - 数据：新增 `demo/events.csv`（300 用户的 visit/add_cart/order/pay 事件，逐级保留率 1.0/0.62/0.42/0.78，固定种子）；RFM 与波动预警复用 `demo/orders.csv`。
   - 「渠道漏斗转化」：file → SQL（按 step 去重计数 + 步骤序号）→ window（`first_value(users)` 取访问层、`lag(users)` 取上一层）→ SQL（`pct_of_visit` / `step_rate`）→ output（funnel 图）。窗口节点只支持单一 OVER 子句，所以「全局总访问数」用 `first_value` 实现，不能写成 `max(users) OVER ()`（会被拼成 `OVER (ORDER BY ord)`，变成 running max）。
