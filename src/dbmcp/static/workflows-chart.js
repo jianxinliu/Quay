@@ -195,6 +195,91 @@
       return _decorate(opt, cfg);
     }
 
+    // ---- radar（多维度对比：一行一个实体，一列一个维度）----
+    if (t === "radar") {
+      var rxi = result.columns.indexOf(cfg.x);
+      var dims = (cfg.ys || "").split(/[,\s]+/).filter(Boolean);
+      if (!dims.length) {
+        dims = result.columns.filter(function (c, i) {
+          return i !== rxi && result.rows.some(function (r) { return typeof r[i] === "number"; });
+        });
+      }
+      var dis = dims.map(function (d) { return result.columns.indexOf(d); })
+                    .filter(function (i) { return i >= 0; });
+      if (!dis.length) return _emptyOpt(opt, "雷达图需要选维度列（数值列），可多列");
+      var indicator = dis.map(function (idx) {
+        var mx = 0;
+        result.rows.forEach(function (r) {
+          var v = typeof r[idx] === "number" ? r[idx] : +r[idx];
+          if (!isNaN(v) && v > mx) mx = v;
+        });
+        return { name: result.columns[idx], max: mx > 0 ? Math.ceil(mx * 1.15) : 1 };
+      });
+      opt.tooltip = { trigger: "item", backgroundColor: "#2b2d30", borderColor: "#393b40",
+                      textStyle: { color: "#bcbec4" } };
+      opt.radar = { indicator: indicator, radius: "62%", center: ["50%", "54%"],
+                    axisName: { color: "#bcbec4" },
+                    splitLine: { lineStyle: { color: "#393b40" } },
+                    splitArea: { show: false },
+                    axisLine: { lineStyle: { color: "#393b40" } } };
+      opt.series = [{ type: "radar", data: result.rows.slice(0, 8).map(function (r, i) {
+        return { name: rxi >= 0 ? String(r[rxi]) : "第 " + (i + 1) + " 行",
+                 value: dis.map(function (idx) {
+                   var v = r[idx];
+                   return typeof v === "number" ? v : (+v || 0);
+                 }) };
+      }) }];
+      if (rxi >= 0) opt.legend = { textStyle: { color: "#bcbec4" }, top: 6 };
+      return _decorate(opt, cfg);
+    }
+
+    // ---- gauge（单值仪表盘：适合完成率、得分、占比）----
+    if (t === "gauge") {
+      var gyi = result.columns.indexOf(cfg.y);
+      if (gyi < 0) return _emptyOpt(opt, "仪表盘需要选一个数值列 (Y 轴列)");
+      var grow = result.rows[0] || [];
+      var gval = typeof grow[gyi] === "number" ? grow[gyi] : (+grow[gyi] || 0);
+      var gmax = cfg.max ? +cfg.max : Math.max(100, Math.ceil(gval * 1.2));
+      var gname = "";
+      if (cfg.x) { var gxi = result.columns.indexOf(cfg.x); if (gxi >= 0) gname = String(grow[gxi]); }
+      opt.tooltip = { trigger: "item", backgroundColor: "#2b2d30", borderColor: "#393b40",
+                      textStyle: { color: "#bcbec4" } };
+      opt.series = [{ type: "gauge", max: gmax, radius: "72%", center: ["50%", "56%"],
+        progress: { show: true, width: 12 },
+        axisLine: { lineStyle: { width: 12, color: [[0.6, "#5b8dd6"], [0.85, "#d9a343"], [1, "#c05555"]] } },
+        pointer: { itemStyle: { color: "#bcbec4" }, width: 3 },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: "#393b40" } },
+        axisLabel: { color: "#8a8f96", fontSize: 10 },
+        detail: { valueAnimation: true, color: "#e6e6e6", fontSize: 22 },
+        title: { color: "#8a8f96", fontSize: 12 },
+        data: [{ value: Math.round(gval * 100) / 100, name: gname }] }];
+      return _decorate(opt, cfg);
+    }
+
+    // ---- dual（柱 + 线，双 Y 轴：量纲不同但要对齐趋势，如收入与订单数）----
+    if (t === "dual") {
+      var dxi = result.columns.indexOf(cfg.x);
+      var dy1 = result.columns.indexOf(cfg.y);
+      var dy2 = result.columns.indexOf(cfg.y2);
+      if (dxi < 0 || dy1 < 0 || dy2 < 0)
+        return _emptyOpt(opt, "双 Y 轴需要选 X 轴、左轴列、右轴列");
+      function _n(v) { return typeof v === "number" ? v : (+v || 0); }
+      opt.legend = { textStyle: { color: "#bcbec4" }, top: 6 };
+      opt.grid.top = 34;
+      opt.xAxis = Object.assign({ type: "category",
+                                  data: result.rows.map(function (r) { return String(r[dxi]); }) }, axis);
+      opt.yAxis = [Object.assign({ type: "value", name: cfg.y }, axis),
+                   Object.assign({ type: "value", name: cfg.y2, splitLine: { show: false } }, axis)];
+      opt.series = [
+        { name: cfg.y, type: "bar", yAxisIndex: 0, barMaxWidth: 30,
+          data: result.rows.map(function (r) { return _n(r[dy1]); }) },
+        { name: cfg.y2, type: "line", yAxisIndex: 1, smooth: true, symbolSize: 6,
+          data: result.rows.map(function (r) { return _n(r[dy2]); }) }
+      ];
+      return _decorate(opt, cfg);
+    }
+
     // ---- 老的 bar/line/pie/scatter/area ----
     var data = chartRowsFromResult(result, cfg);
     if (t === "pie") {

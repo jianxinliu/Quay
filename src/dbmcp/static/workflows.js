@@ -519,6 +519,9 @@
           { value: "histogram", label: "直方图（单列分布）", group: "统计" },
           { value: "heatmap", label: "热力图（相关矩阵）", group: "统计" },
           { value: "boxplot", label: "箱线图（分位数）", group: "统计" },
+          { value: "radar", label: "雷达图（多维度对比）", group: "统计" },
+          { value: "gauge", label: "仪表盘（单值完成度）", group: "统计" },
+          { value: "dual", label: "双 Y 轴（柱 + 线）", group: "多列" },
           { value: "funnel", label: "漏斗图", group: "业务" }
         ];
       },
@@ -1148,13 +1151,18 @@
       +           '<div class="row"><label>X 轴列<span class="wf-hint">（boxplot 用作分组、heatmap 忽略）</span></label>'
       +             '<dg-select class="wf-chart-cfg-in" :model-value="node.cfg.chart.x"'
       +               ' :options="chartXOptions" @update:model-value="v => { node.cfg.chart.x = v; persist() }"/></div>'
-      +           '<div class="row" v-if="!/^(stacked|grouped|multi_)/.test(node.cfg.chart.type||\'\') && node.cfg.chart.type!==\'heatmap\' && node.cfg.chart.type!==\'boxplot\'"><label>Y 轴列</label>'
+      +           '<div class="row" v-if="!/^(stacked|grouped|multi_|radar)/.test(node.cfg.chart.type||\'\') && node.cfg.chart.type!==\'heatmap\' && node.cfg.chart.type!==\'boxplot\'"><label>Y 轴列</label>'
       +             '<dg-select class="wf-chart-cfg-in" :model-value="node.cfg.chart.y"'
       +               ' :options="chartYOptions" @update:model-value="v => { node.cfg.chart.y = v; persist() }"/></div>'
-      +           '<div class="row" v-if="/^(stacked|grouped|multi_)/.test(node.cfg.chart.type||\'\')"><label>Y 列（逗号分隔多列）</label>'
+      +           '<div class="row" v-if="/^(stacked|grouped|multi_|radar)/.test(node.cfg.chart.type||\'\')"><label>{{ node.cfg.chart.type===\'radar\' ? \'维度列（逗号分隔，一列一个轴）\' : \'Y 列（逗号分隔多列）\' }}</label>'
       +             '<input v-model="node.cfg.chart.ys" @change="persist" spellcheck="false" placeholder="revenue, cost, roi"></div>'
       +           '<div class="row" v-if="node.cfg.chart.type===\'histogram\'"><label>分箱数</label>'
       +             '<input type="number" v-model.number="node.cfg.chart.bins" @change="persist" placeholder="留空自动（√N）"></div>'
+      +           '<div class="row" v-if="node.cfg.chart.type===\'gauge\'"><label>最大值<span class="wf-hint">（留空按数值自动）</span></label>'
+      +             '<input type="number" v-model.number="node.cfg.chart.max" @change="persist" placeholder="100"></div>'
+      +           '<div class="row" v-if="node.cfg.chart.type===\'dual\'"><label>右 Y 轴列</label>'
+      +             '<dg-select class="wf-chart-cfg-in" :model-value="node.cfg.chart.y2"'
+      +               ' :options="chartYOptions" @update:model-value="v => { node.cfg.chart.y2 = v; persist() }"/></div>'
       +           '<div class="row" v-if="!/^(heatmap|boxplot|histogram|multi_|stacked|grouped)$/.test(node.cfg.chart.type||\'\')"><label>聚合</label>'
       +             '<dg-select class="wf-chart-cfg-in" :model-value="node.cfg.chart.agg"'
       +               ' :options="chartAggOptions" @update:model-value="v => { node.cfg.chart.agg = v; persist() }"/></div>'

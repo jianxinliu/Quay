@@ -6,6 +6,11 @@
   - **节点卡片**：`workflows.css` 的 `.wf-fnode` 高度 40→68，`workflows.js` 的 `NODE_H` 同步；新增 `nodeAbout(type)` 给出每类节点的一句话用途，卡片结构变成「类型徽章+名字 / 用途 / 配置摘要（最多两行，`-webkit-line-clamp:2`）」。用途文案控制在 12 个汉字内，180px 宽才能整行显示。
   - **图表**（`workflows-chart.js`）：新增 `_decorate(opt, cfg)` 统一给所有图表加 toolbox（saveAsImage + restore）、类目轴 dataZoom（inside + slider）、可选 `showLabel`；`chartOptionFor` 的 7 个 return 点都走它。面板加「数值标签」勾选框。
   - **踩坑**：批量把 `return opt` 替换成 `return _decorate(opt, cfg)` 时，把 `_decorate` 自己结尾的 `return opt` 也替换了 → 无限递归，图表空白且 devtools 里没有明显报错（Vue 吞了 watch 里的异常）。现象是 `.wf-chart-el` 有尺寸但内部无 canvas。教训：函数内批量替换后，确认新函数自身没有被替换。
+  - **三类新图表**（`workflows-chart.js` + `workflows.js` 面板）：
+    - `radar`：`x` 作实体名、`ys` 逗号分隔作各轴；每行一个多边形（最多 8 个），缺 `ys` 时自动取数值列；**至少 3 个维度才是多边形，2 个维度是一条线段**（ECharts 对两个 indicator 的正常行为）。
+    - `gauge`：取第一行的 `y` 值，`cfg.max` 可指定量程（留空按 100），0-60/60-80/80-100 三色档。
+    - `dual`：`y` 走左轴（柱）、`y2` 走右轴（线），两轴独立刻度。
+    - 面板联动：雷达图把「Y 列」标签改成「维度列（一列一个轴）」并复用多列输入；仪表盘多一个「最大值」；双轴多一个「右 Y 轴列」。
   - **示例图表配置**：原来把 chart 存在工作流级 `chart` 列，而画布只读 output 节点的 `cfg.chart` → 示例点开永远是表格。现在两处都写；趋势图改成 `line + agg=sum`（按天汇总），不再把多个渠道的累计值混在一条线上。
   - **示例升级判定**：`_chart_of(graph)` 比较新旧图表的完整配置，配置不一致也会重装示例（示例是模板，跟随程序升级）。
 
