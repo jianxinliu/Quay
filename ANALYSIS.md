@@ -87,7 +87,25 @@ agent 探索出的分析被保存为 workflow 给人复用**——知识在人�
   七类节点，拖拽连线成有向无环图；服务端把图编译为 `CREATE OR REPLACE VIEW`（拓扑序，
   环/断线/命名冲突有明确报错），中间节点即工作区视图可单独预览；运行逐节点标 ✓/✗；
   图随 workflow 保存（graph 列），载入/重跑原样恢复画布；agent 的 `run_workflow` 同样能跑
-- [ ] P5（可选）：联邦直查（DuckDB ATTACH 远端 MySQL/PG，不落地）、定时运行
+- [x] **P4.5 分析节点扩容**：再补六类 DuckDB 原生能力——窗口（含 `QUALIFY`）、时序分桶
+  （`date_trunc`）、ASOF 时点关联、逆透视（`UNPIVOT`）、质量画像（空值率/基数/最值）、
+  抽样（`USING SAMPLE`）；画布、编辑面板、AI 生成契约同步到 18 类节点
+- [x] **P5 工作区引擎能力**：目录 glob 直扫（`read_parquet('dir/*.parquet')`，
+  多文件建 VIEW 免逐文件导入、分片增删即时可见）、`SUMMARIZE` 一键画像（查询台表右键 +
+  MCP `analysis_summarize`）、结果导出 Parquet/CSV（`COPY … TO`，DuckDB 直写磁盘，
+  查询台导出菜单下载，上限 200 MB）
+- [ ] P6（评估已做，未实现）：联邦直查（DuckDB ATTACH 远端库，不落地）。实测（duckdb 1.5.4，
+  本地 PG 17 / MySQL 8 容器 / SQLite 文件）：
+  - 三个引擎都能只读 ATTACH、与工作区表跨源 JOIN、把谓词下推到远端（`POSTGRES_SCAN` /
+    `MYSQL_SCAN` 的 Filters 在扫描节点内）；`READ_ONLY` 下写入被拒绝。
+  - 命名空间不同：SQLite 是 `别名.表`；Postgres 必须三段 `别名.库.表`（如 `pg.public.orders`）；
+    MySQL 是 `别名.库.表`。
+  - `postgres_scanner` / `mysql_scanner` 需要联网 `INSTALL`（SQLite 内置），离线部署要预装或随包分发。
+  - **凭证风险**：ATTACH 串必须带密码，且连接失败时 DuckDB 会把整串（含明文密码）写进异常文本。
+    原样透传给 agent 或落审计等于泄露——实现时要自己捕获并脱敏，审计只记别名与主机/库，不记串。
+  - 实现形态建议：不做「自动 attach 所有连接」（每条 SQL 都建 N 条远端连接、单点失败互相拖累），
+    而是显式 `analysis_attach(workspace, project, connection, alias)`：服务端用该连接的 reader
+    账号构造串、只读 attach，之后工作区里可直接 `SELECT … FROM alias.…`；别名冲突报错。
 
 ## 使用
 

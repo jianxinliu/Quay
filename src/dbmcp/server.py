@@ -1436,6 +1436,28 @@ def build_mcp(service: DbmService) -> FastMCP:
             raise agent_error(e) from e
 
     @mcp.tool
+    async def analysis_import_file(
+        workspace: Annotated[str, Field(description="Workspace name (created automatically if it doesn't exist)")],
+        dataset: Annotated[str, Field(description="Name of the dataset to create")],
+        path: Annotated[str, Field(description="Local path: one data file, a directory, or a glob such as /data/parts/*.parquet")],
+        ctx: Context | None = None,
+    ) -> dict:
+        """Load a local CSV/TSV/Parquet/JSON file — or a whole directory / glob — into the workspace.
+
+        Use this when the data already sits on this machine as exported files (no database
+        connection needed). One file becomes a table (snapshot: later edits to the source file
+        don't change it); a directory or glob becomes a view over the matching files, so added
+        or replaced shards are picked up without importing again. A batch mixing file types is
+        rejected. Paths are only ever parsed as data files: unsupported extensions fail.
+        """
+        caller = _caller_from_ctx(ctx)
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: service.analysis_import_file(workspace, dataset, path, caller))
+        except Exception as e:  # noqa: BLE001
+            raise agent_error(e) from e
+
+    @mcp.tool
     async def analysis_sql(
         workspace: str,
         sql: Annotated[str, Field(description="Any SQL inside the workspace: JOIN/aggregation/CREATE VIEW/DDL are all fine (local sandbox, never touches production)")],
@@ -1453,6 +1475,25 @@ def build_mcp(service: DbmService) -> FastMCP:
         try:
             return await anyio.to_thread.run_sync(
                 lambda: service.analysis_sql(workspace, sql, caller, max_rows))
+        except Exception as e:  # noqa: BLE001
+            raise agent_error(e) from e
+
+    @mcp.tool
+    async def analysis_summarize(
+        workspace: str,
+        target: Annotated[str, Field(description="Dataset name in the workspace, or a SQL query (SELECT ...)")],
+        ctx: Context | None = None,
+    ) -> dict:
+        """Profile a dataset in one call (DuckDB SUMMARIZE): per column — type, min, max,
+        approximate distinct count and null percentage.
+
+        Cheaper than writing the aggregates yourself when you first need to judge whether
+        the data is usable (empty columns, unexpected ranges, high cardinality keys).
+        """
+        caller = _caller_from_ctx(ctx)
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: service.analysis_summarize(workspace, target, caller))
         except Exception as e:  # noqa: BLE001
             raise agent_error(e) from e
 

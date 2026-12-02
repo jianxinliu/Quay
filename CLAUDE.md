@@ -49,6 +49,7 @@ bash scripts/install-launchd.sh                         # macOS 常驻（幂等�
 - **写 sqlglot 逻辑前先跑实验脚本验证解析行为**；解析/分词失败 catch 基类 `SqlglotError`，默认拒绝按写处理；给 sqlglot 解析和给 DB 执行是两条路，归一化只作用于前者。
 - **grep 大前端文件要加 `-a`**（`console.js` 等会被当成二进制静默返回空，据此下「代码被删了」的结论会错）。
 - **改 .py 要重启测试服务**（uvicorn 不热重载）；自家静态 js/css 是 no-cache，刷新即生效。
+- **DuckDB 探针先把 cwd 指到临时目录**：`ATTACH '<连接串>'` 若没被识别成远端，DuckDB 会在当前目录建一个以整条连接串为名的库文件（含明文密码）。提交前看 `git status` 全表，别用 `git add -A` 盲加。
 - **浏览器 e2e**：合成打字对 Monaco 不可靠，用 `javascript_tool` 直接 `monaco.editor.getEditors()[0].getModel().setValue(...)`；Vue 生产构建拿不到 `app._instance`，要造状态就在**不加载查询台的页面**上改 localStorage（键 `dbm-console-v2`）再进查询台。
 - **常驻服务里的辅助线程一律 daemon**；**离开进程边界的副作用**（通知/邮件/webhook）在库/服务层默认 no-op，只有 `_cmd_serve` 注入真实现——否则跑测试会真的发通知。
 - **密钥不落日志、审计、工具返回值**：语句文本可能含密钥的功能（DCL、`CONFIG SET requirepass`）在生成处就分执行版与审计版。

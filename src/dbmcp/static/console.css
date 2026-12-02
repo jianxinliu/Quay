@@ -407,6 +407,10 @@ html.theme-light .dg-root, html.theme-light .rd-root, html.theme-light .pv-root,
 .dg-drop-modal .hd .x:hover { color: var(--dg-red); }
 .dg-drop-modal .dp-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px; }
 .dg-drop-modal .dp-warn { color: var(--dg-muted); font-size: 12px; margin-bottom: 8px; }
+/* 数据画像表格：宽表横向滚动，表头吸顶 */
+.summ-tb { width: 100%; border-collapse: collapse; font-size: 12px; }
+.summ-tb th, .summ-tb td { border-bottom: 1px solid #2c3a47; padding: 4px 8px; text-align: left; white-space: nowrap; }
+.summ-tb th { color: #9fc6ee; position: sticky; top: 0; background: #1b2530; }
 .dg-drop-modal .dp-list { display: flex; flex-wrap: wrap; gap: 5px; }
 .dg-drop-modal .dp-list code { background: #4a2b2d; color: #ffd9d6; border: 1px solid #7c3a3a;
   border-radius: 5px; padding: 2px 8px; font-size: 12px; font-family: var(--dg-mono); }

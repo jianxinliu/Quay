@@ -36,13 +36,36 @@ register({
         "Unsupported file type {suffix} (supported: csv/tsv/parquet/json/jsonl)",
     ),
     "analysis.dataset_not_found": ("数据集 {dataset} 不存在", "Dataset {dataset} does not exist"),
+    "analysis.mixed_file_types": (
+        "一批文件里混了多种格式（{suffixes}），请按格式分开导入",
+        "The files mix several formats ({suffixes}); import them separately",
+    ),
+    "analysis.unsupported_export_format": (
+        "不支持的导出格式 {format}（支持 parquet/csv）",
+        "Unsupported export format {format} (supported: parquet/csv)",
+    ),
+    "analysis.export_too_large": (
+        "导出结果 {size} 超过上限 {limit}，请先聚合或加 WHERE 缩小范围",
+        "Export size {size} exceeds the limit {limit}; aggregate or filter it down first",
+    ),
 })
 
 MAX_SNAPSHOT_ROWS = 500_000       # 快照行数硬上限（防拉挂源库/塞爆本地）
 DEFAULT_SNAPSHOT_ROWS = 200_000   # 默认快照行数
 MAX_RESULT_ROWS = 5_000           # 工作区查询默认返回上限（分页兜底仍由调用方做）
+MAX_EXPORT_BYTES = 200 * 1024 * 1024  # 导出上限：数据量大该先在库里聚合，不是搬到浏览器
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][\w-]{0,63}$")
+
+# DuckDB 原生读文件函数：按扩展名选，多个文件时同一函数接受 glob（Schema 也会合并）
+_READERS = {
+    ".csv": "read_csv_auto",
+    ".tsv": "read_csv_auto",
+    ".parquet": "read_parquet",
+    ".json": "read_json_auto",
+    ".jsonl": "read_json_auto",
+    ".ndjson": "read_json_auto",
+}
 
 
 class AnalysisError(Exception):
@@ -145,8 +168,7 @@ class AnalysisStore:
             types = _infer_types(columns, rows)
             cols_ddl = ", ".join(f'"{c}" {t}' for c, t in zip(columns, types, strict=True))
             if replace:
-                con.execute(f'DROP TABLE IF EXISTS "{dataset}"')
-                con.execute(f'DROP VIEW IF EXISTS "{dataset}"')
+                self._drop_any(con, dataset)
             con.execute(f'CREATE TABLE "{dataset}" ({cols_ddl})')
             if rows:
                 ph = ", ".join(["?"] * len(columns))
@@ -158,32 +180,78 @@ class AnalysisStore:
         finally:
             con.close()
 
+    @staticmethod
+    def _drop_any(con, name: str) -> None:
+        """按实际类型删表/视图（同名 VIEW 上执行 DROP TABLE 会报类型错误）。"""
+        row = con.execute(
+            "SELECT table_type FROM information_schema.tables"
+            " WHERE table_schema = 'main' AND table_name = ?", [name]).fetchone()
+        if row is None:
+            return
+        kind = "VIEW" if "VIEW" in row[0].upper() else "TABLE"
+        con.execute(f'DROP {kind} IF EXISTS "{name}"')
+
+    @staticmethod
+    def _resolve_files(path: str) -> tuple[list[Path], str]:
+        """把「单个文件 / 目录 / glob」归一成（文件列表, 交给 read_* 的路径或模式）。
+
+        目录只取其中的直接子文件，不递归子目录——分片目录按惯例是平铺的。
+        """
+        import glob as _glob  # noqa: PLC0415  只有导入文件时需要
+
+        raw = str(Path(path).expanduser())
+        if Path(raw).is_dir():
+            pattern = str(Path(raw) / "*")
+        elif any(ch in raw for ch in "*?["):
+            pattern = raw
+        else:
+            p = Path(raw)
+            if not p.is_file():
+                raise AnalysisError(t("analysis.file_not_found", path=p))
+            return [p], raw
+        files = sorted(p for p in (Path(f) for f in _glob.glob(pattern, recursive=True))
+                       if p.is_file())
+        if not files:
+            raise AnalysisError(t("analysis.file_not_found", path=pattern))
+        return files, pattern
+
     def import_file(self, workspace: str, dataset: str, path: str, replace: bool = True,
                     record_spec: bool = True) -> int:
-        """导入本地 CSV / Parquet / JSON 文件（DuckDB 原生读取，类型自动推断）。"""
+        """导入本地 CSV / Parquet / JSON —— 单个文件、一个目录或一条 glob 均可。
+
+        单文件物化成 TABLE（快照语义：源文件之后变了不影响已有结果）；一批文件建 VIEW
+        直接读——分片常会追加/替换，视图跟着文件走，也不必再拷一份。
+        """
         _valid_name(dataset, t("analysis.kind_dataset"))
-        p = Path(path).expanduser()
-        if not p.is_file():
-            raise AnalysisError(t("analysis.file_not_found", path=p))
-        suffix = p.suffix.lower()
-        reader = {
-            ".csv": "read_csv_auto(?)",
-            ".tsv": "read_csv_auto(?)",
-            ".parquet": "read_parquet(?)",
-            ".json": "read_json_auto(?)",
-            ".jsonl": "read_json_auto(?)",
-            ".ndjson": "read_json_auto(?)",
-        }.get(suffix)
+        files, pattern = self._resolve_files(path)
+        suffixes = {f.suffix.lower() for f in files}
+        if len(suffixes) > 1:
+            raise AnalysisError(t("analysis.mixed_file_types",
+                                  suffixes=", ".join(sorted(suffixes))))
+        suffix = suffixes.pop()
+        reader = _READERS.get(suffix)
         if reader is None:
             raise AnalysisError(t("analysis.unsupported_file_type", suffix=suffix))
+        # 目录/通配表达的是「一组文件」：即使当前只匹配到一个，也建视图，
+        # 这样后续新增的分片不用重新导入就能被读进来。
+        many = len(files) > 1 or pattern != str(files[0])
+        target = pattern if many else str(files[0])
         con = self._connect(workspace, must_exist=False)
         try:
             if replace:
-                con.execute(f'DROP TABLE IF EXISTS "{dataset}"')
-                con.execute(f'DROP VIEW IF EXISTS "{dataset}"')
-            con.execute(f'CREATE TABLE "{dataset}" AS SELECT * FROM {reader}', [str(p)])
+                self._drop_any(con, dataset)
+            if many:
+                # 视图要存下 SQL 文本，无法用预编译参数绑定路径 → 字面量转义单引号
+                literal = target.replace("'", "''")
+                con.execute(f'CREATE VIEW "{dataset}" AS SELECT * FROM {reader}(\'{literal}\')')
+            else:
+                con.execute(f'CREATE TABLE "{dataset}" AS SELECT * FROM {reader}(?)', [target])
             if record_spec:
-                self._save_provenance(con, dataset, {"kind": "file", "path": str(p)})
+                spec: dict[str, Any] = {"kind": "files" if many else "file", "path": target,
+                                        "format": suffix.lstrip(".")}
+                if many:
+                    spec["files"] = len(files)
+                self._save_provenance(con, dataset, spec)
             return int(con.execute(f'SELECT count(*) FROM "{dataset}"').fetchone()[0])
         finally:
             con.close()
@@ -210,13 +278,7 @@ class AnalysisStore:
         _valid_name(dataset, t("analysis.kind_dataset"))
         con = self._connect(workspace)
         try:
-            row = con.execute(
-                "SELECT table_type FROM information_schema.tables"
-                " WHERE table_schema = 'main' AND table_name = ?", [dataset]).fetchone()
-            if row is None:
-                return
-            kind = "VIEW" if "VIEW" in row[0].upper() else "TABLE"
-            con.execute(f'DROP {kind} IF EXISTS "{dataset}"')
+            self._drop_any(con, dataset)
         finally:
             con.close()
 
@@ -247,6 +309,57 @@ class AnalysisStore:
                     "indexes": [], "primary_key": []}
         finally:
             con.close()
+
+    def _source_expr(self, target: str) -> str:
+        """数据集名 → 带引号的表引用；写成查询的 → 括号包裹。
+
+        SUMMARIZE / COPY 都接受这两种形态；引号与标识校验在这里统一做，调用方不拼 SQL。
+        """
+        src = (target or "").strip().rstrip(";")
+        if not src:
+            raise AnalysisError(t("analysis.dataset_not_found", dataset=repr(target)))
+        head = re.sub(r"^[(\s]+", "", src).split(None, 1)[0].lower()
+        if src.startswith("(") or head in ("select", "with", "values", "table"):
+            return f"({src})"
+        _valid_name(src, t("analysis.kind_dataset"))
+        return f'"{src}"'
+
+    def summarize(self, workspace: str, target: str, max_rows: int = MAX_RESULT_ROWS) -> dict:
+        """SUMMARIZE 列级画像：类型、min/max、近似基数、空值率。"""
+        return self.run_sql(workspace, f"SUMMARIZE {self._source_expr(target)}", max_rows)
+
+    def export_bytes(self, workspace: str, target: str, fmt: str = "parquet") -> bytes:
+        """把数据集或查询结果导出成 Parquet/CSV 字节（HTTP 下载用）。
+
+        DuckDB 直接写文件再读回内存：结果大小有上限（MAX_EXPORT_BYTES），
+        更大的结果该先在库里聚合，而不是搬到浏览器。
+        """
+        import os
+        import tempfile
+
+        fmt = (fmt or "parquet").lower().lstrip(".")
+        if fmt not in ("parquet", "csv"):
+            raise AnalysisError(t("analysis.unsupported_export_format", format=fmt))
+        src = self._source_expr(target)
+        copy_src = src if src.startswith("(") else f"(SELECT * FROM {src})"
+        opts = "FORMAT PARQUET" if fmt == "parquet" else "FORMAT CSV, HEADER"
+        con = self._connect(workspace)
+        fd, tmp = tempfile.mkstemp(suffix="." + fmt)
+        os.close(fd)
+        try:
+            con.execute(f"COPY {copy_src} TO ? ({opts})", [tmp])
+            size = os.path.getsize(tmp)
+            if size > MAX_EXPORT_BYTES:
+                raise AnalysisError(t("analysis.export_too_large",
+                                      size=f"{size / 1048576:.1f} MB",
+                                      limit=f"{MAX_EXPORT_BYTES // 1048576} MB"))
+            return Path(tmp).read_bytes()
+        finally:
+            con.close()
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _numeric_str(v: Any) -> bool:

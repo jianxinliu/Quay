@@ -2,6 +2,7 @@
 
 开发中真实踩过的坑，每条尽量写「现象 → 根因 → 修法 → 回归测试」。动手前必须记得的操作规则已提炼到 `CLAUDE.md`「开发注意」；这里是完整记录，按时间倒序（新的在前）。
 
+- **DuckDB `ATTACH '连接串'` 会把连接串当文件名写进 CWD**：跑联邦直查探针时，`ATTACH 'host=… user=… password=…' AS pg` 没被识别成远端参数，DuckDB 就在**仓库根目录**建了一个 798 KB 的 duckdb 库文件，文件名就是整条连接串——含明文密码；随后 `git add -A` 把它一起提交了。**修法**：探针与实现一律把 cwd 指到临时目录再 attach；远端 attach 必须显式带 `TYPE POSTGRES`/`TYPE MYSQL` 并先确认参数被接受（失败形式之一是静默建文件）。**已发生的清理**：`git reset --soft HEAD~1` 撤销提交 → 删文件 → `git reflog expire --expire-unreachable=now --all` + `git gc --prune=now` 清掉对象（否则 blob 仍留在仓库里）。提交前先看 `git status` 全表，异常文件名不能靠 `git add -A` 带进去。
 - **「没配密码」不等于「配了个空引用」**：`resolve_account()` 对未配置的密码返回 `""`，驱动若直接把它交给 `resolve_secret()` 会抛「未知的密钥引用格式: ''」。ClickHouse 的 `default` 用户常常没有密码（示例配置明写「可省略」），于是凡是省略 password 的 CH 连接全都连不上，报错还指向配置格式、与真实原因无关。**修在 `resolve_secret` 这层**（空引用直接返回空串，裸字符串仍报错），而不是每个驱动各判一次空——否则下一个引擎/下一个调用点还会漏。同时「测试连接」的必填校验也要跟配置校验对齐（`probe_connection_fields` 原来只豁免 sqlite/redis）。这类「只有真连一次才会暴露」的问题，SQLite 单测发现不了，属于一定要起真容器验证的那一类。
 - **「随时可点」的动作按钮不能放进改动条**：设置页的 `.set-bar` 只装「保存 / 放弃」，无未保存改动时是 `opacity:0` + `pointer-events:none`。「测试连通性」「刷新模型」「发送测试」这类按钮放进去，页面一打开既看不见也点不了，用户得先随手改个字段才发现——回归测试用「按钮出现在 `<div class='set-bar'>` 标记之前」钉住（`tests/test_ai_settings.py`）。动作按钮就近放在它作用的分区里（`.set-actions` 常驻行）。同样地，动作结果别写进改动条的 `.msg`。
 - **PG 的「库名」不是「schema 名」**：体检把 `scope`（只是展示文本）一并当成 PG 的 schema 过滤值传下去，选了 `reporting` 库就会去查 `schemaname='reporting'`，大表/膨胀这类检查静默返回空、报告显示「正常」。**过滤值与展示标签必须分开传**，PG 选库时过滤值传 `None`（走各自的 `current_schema()`）。

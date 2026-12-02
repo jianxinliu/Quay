@@ -387,6 +387,7 @@
         renamingId: null, renameVal: "",                // tab 就地改名
         acc: { tree: true, bm: true, wf: true, hist: false, snip: true },  // 左栏手风琴各区展开状态
         dropPlan: null,         // {items:[{t,db}], running, results}
+        summPlan: null,         // {target, running, columns, rows, error} 数据画像（SUMMARIZE）
         delSnip: null, delWf: null, wfAsk: null,
         history: [], showHistory: false,
         selAnchor: "",           // shift 区间选择的锚点表 key（最近一次非 shift 点击）
@@ -1695,6 +1696,20 @@
         else if (act === "toanalysis") {
           this.importPlan = { t: t, db: s, workspace: this.workspaces[0] || "ws1",
                               dataset: t, limit: 200000, running: false };
+        }
+        else if (act === "summarize") {
+          // 数据画像：只读分析工作区里的表/视图，SUMMARIZE 一次给出每列的 min/max/空值率/基数
+          var at = this.activeTab;
+          this.summPlan = { target: q, running: true, columns: [], rows: [], error: "" };
+          apiPost("/admin/analysis/summarize", { conn: at.conn, target: q })
+            .then(function (d) {
+              var p = self.summPlan; if (!p) return;
+              p.running = false;
+              if (!d.ok) { p.error = d.error || "画像失败"; return; }
+              p.columns = d.columns || []; p.rows = d.rows || [];
+            }).catch(function (e) {
+              if (self.summPlan) { self.summPlan.running = false; self.summPlan.error = "" + e; }
+            });
         }
         else if (act === "import") this.openImport(t, s);
         else if (act === "drop") {
@@ -3751,6 +3766,28 @@
           setTimeout(function () { self.pollExport(jobId); }, 1200);
         });
       },
+      // 分析工作区导出 Parquet：DuckDB 直接写出文件，浏览器按 attachment 下载
+      exportAnalysisParquet: function () {
+        this.exportOpen = false;
+        var t = this.activeTab; if (!t) return;
+        var sql = (this.resultSql(t) || "").trim().replace(/;\s*$/, "");
+        if (!sql) { this.flash("没有可导出的 SQL"); return; }
+        var self = this;
+        this.flash("导出 Parquet 中…");
+        var fd = new FormData();
+        fd.append("conn", t.conn); fd.append("target", sql); fd.append("format", "parquet");
+        fetch("/admin/analysis/export", { method: "POST", body: fd }).then(function (r) {
+          if (!r.ok) {
+            return r.json().then(function (d) { throw new Error(d.error || ("HTTP " + r.status)); });
+          }
+          var cd = r.headers.get("Content-Disposition") || "";
+          var m = /filename="([^"]+)"/.exec(cd);
+          return r.blob().then(function (b) { return { blob: b, name: m ? m[1] : "export.parquet" }; });
+        }).then(function (x) {
+          download(x.blob, x.name);
+          self.flash("已导出 " + x.name);
+        }).catch(function (e) { self.flash("导出失败：" + (e && e.message || e)); });
+      },
       cancelExport: function () {
         var m = this.expModal; if (!m || m.status !== "running") return;
         var self = this, jid = m.jobId;
@@ -4323,6 +4360,7 @@
         }
         // 体检弹窗按设计只能由右上角 ✕ 退出（避免误按 Esc 丢掉正在跑或在看的结果）
         if (e.key === "Escape" && self.dropPlan) { e.preventDefault(); self.closeDropPlan(); }
+        if (e.key === "Escape" && self.summPlan) { e.preventDefault(); self.summPlan = null; }
       });
       window.addEventListener("resize", function () { if (chartInst) chartInst.resize(); });
       // 恢复的活动 tab 若在图表视图，重画
@@ -4866,6 +4904,7 @@
                 <div v-if="exportOpen" class="dg-menu-pop">
                   <button @click="exportAs('csv')">CSV</button><button @click="exportAs('json')">JSON</button>
                   <button @click="exportAs('markdown')">Markdown</button><button @click="exportAs('xlsx')">Excel (.xlsx)</button>
+                  <button v-if="isAnalysis" @click="exportAnalysisParquet">Parquet（分析工作区）</button>
                 </div>
               </span>
             </span>
@@ -5020,6 +5059,7 @@
       <button @click="ctxAction('copy')">复制表名</button>
       <button @click="ctxAction('import')">导入数据（CSV/粘贴）…</button>
       <button v-if="!isAnalysis" @click="ctxAction('toanalysis')">导入到分析工作区…</button>
+      <button v-if="isAnalysis" @click="ctxAction('summarize')">数据画像（SUMMARIZE）</button>
     </template>
     <template v-else>
       <button @click="ctxAction('copy')">复制表名列表</button>
@@ -5130,6 +5170,31 @@
           <span class="ft-note">失败的需要你逐条核对原因；成功的表已从左树移除</span>
         </template>
       </div>
+    </div>
+  </div>
+
+  <!-- 数据画像（SUMMARIZE）：列级统计，判断数据能不能用；只读工作区，不碰源库 -->
+  <div v-if="summPlan" class="dg-drop-modal" @click.self="summPlan=null">
+    <div class="box" style="width:min(1100px,96vw)">
+      <div class="hd">
+        <span class="t" style="color:#9fc6ee">数据画像 {{ summPlan.target }}</span>
+        <span class="sub">DuckDB SUMMARIZE · 每列一行</span>
+        <span class="x" @click="summPlan=null" title="关闭（Esc）">✕</span>
+      </div>
+      <div class="dp-body">
+        <div v-if="summPlan.running" class="dp-warn">画像中…（多文件视图会逐分片统计）</div>
+        <div v-else-if="summPlan.error" class="dp-warn" style="color:#ffb4b4">{{ summPlan.error }}</div>
+        <table v-else-if="summPlan.columns.length" class="summ-tb">
+          <thead><tr><th v-for="c in summPlan.columns" :key="c">{{ c }}</th></tr></thead>
+          <tbody>
+            <tr v-for="(row, i) in summPlan.rows" :key="i">
+              <td v-for="(v, j) in row" :key="j">{{ v === null || v === undefined ? "—" : v }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="dp-warn">没有可统计的列（空表或视图不可读）。</div>
+      </div>
+      <div class="ft"><button class="ck-mini" @click="summPlan=null">关闭</button></div>
     </div>
   </div>
 

@@ -172,27 +172,57 @@ Workflow 是一张有向无环图（DAG），在 DuckDB 分析工作区里从各
 节点 node = {"id":"唯一短id","type":"类型","name":"节点名","cfg":{...}}
 - name 必须字母开头、仅含字母/数字/下划线（会作为中间视图名，下游用 name 引用它）
 - 不要写 x/y 坐标（由系统自动排版）
-type 及其 cfg：
-- source   取数（无输入）      cfg:{"conn":"project/connection","sql":"SELECT ...","limit":可选整数}
-- filter   过滤（1 输入 in）    cfg:{"where":"amount > 0"}         → SELECT * FROM 上游 WHERE ...
-- join     连接（2 输入 left/right）cfg:{"kind":"INNER|LEFT|RIGHT|FULL","on":"l.id = r.uid","select":"l.*, r.name"}  左表别名 l、右表别名 r
-- aggregate 聚合（1 输入 in）   cfg:{"group":"city","aggs":"count(*) AS n, sum(amount) AS total"}
-- sql      自由 SQL（任意输入） cfg:{"sql":"SELECT ... FROM 上游节点name ..."}   直接用上游节点的 name 当表名
-- output   输出（1 输入 in，最多一个，终点）cfg:{"order_by":"total DESC","limit":100}
+- 加工节点在 DuckDB 里编译为视图/表，SQL 方言是 DuckDB，不是 MySQL/PG
 
-边 edge = {"from":"上游node.id","to":"下游node.id","port":"in|left|right"}
-- 普通节点用 port "in"；join 的两个输入分别用 "left" 和 "right"
-- from/to 用节点的 id（不是 name）；下游 SQL 里引用上游时用 name
+取数与终点：
+- source   取数（无输入）  cfg:{"conn":"project/connection","sql":"SELECT ...","limit":可选整数}
+- output   输出（1 输入 in，终点）  cfg:{"order_by":"total DESC","limit":100}
+
+加工节点（默认 1 输入 in）：
+- filter     cfg:{"where":"amount > 0"}
+- aggregate  cfg:{"group":"city","aggs":"count(*) AS n, sum(amount) AS total"}
+- distinct   cfg:{"cols":"可选，留空 = 整行去重"}
+- sql        cfg:{"sql":"SELECT ... FROM 上游name ..."}  可直接写任意 DuckDB SQL
+- pivot      cfg:{"on":"channel","using":"sum(amount)","group":"可选,day"}   DuckDB PIVOT
+- describe   cfg:{"cols":"amount, revenue"}   数值列描述统计（n/nulls/min/max/avg/std/q25/q50/q75）
+- percentile cfg:{"col":"amount","quantiles":"0.25,0.5,0.75,0.95","group":"可选"}
+- correlate  cfg:{"cols":"a, b, c"}   两两 Pearson 相关系数
+- window     cfg:{"partition":"可选,sym","order_by":"可选,ts","exprs":"每行一个表达式","qualify":"可选,rn = 1"}
+  exprs 每行一个「表达式 AS 别名」，系统自动补 OVER (PARTITION BY … ORDER BY …)；
+  qualify 直接过滤窗口结果（如每组第一行 rn = 1），不必再套一层 SQL
+- timeseries cfg:{"time_col":"ts","grain":"day","group":"可选,sym","aggs":"sum(qty) AS qty"}
+  grain: second/minute/hour/day/week/month/quarter/year；按 date_trunc 分桶聚合
+- unpivot    cfg:{"cols":"q1, q2","name_col":"metric","value_col":"value"}   宽表转长表
+- quality    cfg:{"cols":"amount, status"}   数据质量画像，每列一行：nulls/null_pct/distinct_count/min/max
+- sample     cfg:{"mode":"rows|percent","value":100,"method":"system|bernoulli"}   采样
+
+两路连接的节点（端口分别是 in_1 左表、in_2 右表，SQL 别名 a/b）：
+- join      cfg:{"kind":"INNER|LEFT|RIGHT|FULL","on":"a.id = b.uid","select":"a.*, b.name AS user_name"}
+- asof_join cfg:{"kind":"INNER|LEFT","on":"a.sym = b.sym AND a.ts >= b.ts","select":"a.*, b.bid"}
+  时序对齐：每条记录匹配右表「当时最新」的一条；ON 最后一个条件必须是范围比较
+
+边 edge = {"from":"上游node.id","to":"下游node.id","port":"端口"}
+- 单输入节点 port 写 "in"
+- join / asof_join 用 "in_1" 和 "in_2"
 
 规则：source 的 conn 必须是给定「可用连接」里的某个值；只用给定表结构里真实存在的表和列；图必须无环。
 
-示例（把一个库的订单按用户聚合再排序）：
+示例 1（订单按用户聚合再排序）：
 {"nodes":[
   {"id":"a","type":"source","name":"orders","cfg":{"conn":"demo/main","sql":"SELECT user_id, amount FROM orders","limit":100000}},
   {"id":"b","type":"aggregate","name":"by_user","cfg":{"group":"user_id","aggs":"sum(amount) AS total"}},
   {"id":"c","type":"output","name":"result","cfg":{"order_by":"total DESC","limit":50}}
  ],
- "edges":[{"from":"a","to":"b","port":"in"},{"from":"b","to":"c","port":"in"}]}"""
+ "edges":[{"from":"a","to":"b","port":"in"},{"from":"b","to":"c","port":"in"}]}
+
+示例 2（交易按天走势 + 累计量，只保留每个品种最后一天的累计）：
+{"nodes":[
+  {"id":"a","type":"source","name":"trades","cfg":{"conn":"demo/main","sql":"SELECT sym, ts, qty FROM trades","limit":200000}},
+  {"id":"b","type":"timeseries","name":"daily","cfg":{"time_col":"ts","grain":"day","group":"sym","aggs":"sum(qty) AS qty"}},
+  {"id":"c","type":"window","name":"running","cfg":{"partition":"sym","order_by":"ts","exprs":"sum(qty) AS running_qty\nrow_number() AS rn","qualify":"rn = 1"}},
+  {"id":"d","type":"output","name":"result","cfg":{"order_by":"ts","limit":1000}}
+ ],
+ "edges":[{"from":"a","to":"b","port":"in"},{"from":"b","to":"c","port":"in"},{"from":"c","to":"d","port":"in"}]}"""
 
 DEFAULT_WORKFLOW_PROMPT = (
     "你是数据分析流程设计专家。根据可用连接、表结构和用户需求，设计一张 Workflow DAG。"

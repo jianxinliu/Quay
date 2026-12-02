@@ -2,6 +2,40 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 分析工作区引擎能力：目录 glob 直读、SUMMARIZE 画像、Parquet/CSV 导出（2026-12-02，分支 `main`）：
+  - **导入**（`analysis.py::AnalysisStore`）：`import_file(workspace, dataset, path, replace, record_spec)` 的 `path` 现在接受文件/目录/glob。`_resolve_files()` 把三种输入归一成一个 glob 模式：目录 → `dir/*`；含 `*?[` → 原样当 glob（`glob.glob(recursive=True)`）；否则必须是文件。0 个匹配报 `analysis.file_not_found`。
+    - **单文件物化 TABLE、多文件建 VIEW**：分片（按天/按来源导出的 parquet）常被追加替换，视图跟着文件走才不用每次重新导入；单文件是「一次快照」语义，物化后源文件再改不影响已有结果。后缀集合 >1 报 `analysis.mixed_file_types`（`read_csv_auto` 与 `read_parquet` 不能混在一次 scan 里）。
+    - **踩坑**：`CREATE VIEW … AS SELECT * FROM read_parquet(?)` 报 `Binder Error: Unexpected prepared parameter. This type of statement can't be prepared!`——视图要把 SQL 文本存进 catalog，参数没法延迟绑定。VIEW 分支改成单引号转义的字面量（`target.replace("'", "''")`），TABLE 分支仍用参数绑定。
+    - `_drop_any()` 统一处理「同名对象可能是表也可能是视图」（查 `information_schema.tables.table_type` 再 DROP），`import_rows` 与 `drop_dataset` 共用。
+  - **画像**：`summarize(workspace, target)` 包一层 `SUMMARIZE`；`_source_expr()` 允许 target 是表名或一段查询（以 `(` 开头或首词是 select/with/values/table 时当子查询），所以「跑完一段 SQL 直接看画像」也成立。service `analysis_summarize` + admin `POST /admin/analysis/summarize` + MCP `analysis_summarize`。
+  - **导出**：`export_bytes(workspace, target, fmt)` → `COPY (…) TO ? (FORMAT PARQUET|CSV, HEADER)`；DuckDB 支持在 COPY TO 上绑参数（先验证过），所以路径不必拼字符串。写 `tempfile.mkstemp` 再读回，超过 `MAX_EXPORT_BYTES = 200 MB` 报 `analysis.export_too_large`，finally 删临时文件。service `analysis_export` 返回 `(bytes, filename)`；admin `POST /admin/analysis/export` 以 attachment 返回（parquet `application/octet-stream`、csv `text/csv`）。
+  - **查询台入口**（`static/console.js`）：表右键在 `isAnalysis` 时显示「数据画像（SUMMARIZE）」（与「导入到分析工作区」互斥），结果用 `.dg-drop-modal` 弹窗 + `.summ-tb` 表格展示；结果区导出菜单在分析连接下多一项「Parquet（分析工作区）」，用隐藏 form POST 触发浏览器下载（导出的是当前 tab 的 `resultSql()`，结尾分号会先剥掉）。
+    - **这个文件带一个 NUL 字节**，`edit` 工具会判定为二进制拒绝写入，改用 python 脚本按精确字符串替换（每处 `assert count==1`），改完 `node --check`。
+  - **测试**：`tests/test_analysis.py` 四条（目录建视图 + 落分片后行数变化 + SUMMARIZE 列名、混合格式报错、parquet/csv 导出回读、非法格式）；新 `tests/test_analysis_admin.py` 三条走真实 HTTP 路由（summarize JSON、parquet 的 content-type/disposition 且读回 3 行、csv 头 + 坏格式 400）；另有一条画布「文件」节点指向目录的端到端（运行落成视图、追加分片后重跑即包含）。全量 **1395 passed / 19 skipped**。
+  - **浏览器验证**：8201 实例手工造 ws1 工作区（`analysis/ws1` 连接）→ 左树右键 `sales` 只出现「数据画像」「DROP」，点开画像弹窗 4 行 × 12 列、null 显示 `—`；编辑器跑 `SELECT * FROM sales` 后导出菜单出现「Parquet（分析工作区）」，点击后审计落到 `analysis_export`（detail `parquet 621 bytes`，文件可被 DuckDB 读回 3 行）。
+  - **给 agent 的入口**：`analysis_import_file` 开放为按需能力（不在默认 10 个核心工具里，走 `list_capabilities` → `call_capability`）；路径可为文件/目录/glob，单文件落表、目录落视图。
+  - **提交前 review 修的三处**：① 目录/通配当前只匹配到一个文件时原本会落成表，后续新分片不生效——改为「目录或通配形态一律建视图」；② `_translate_legacy_aliases` 会把字符串字面量里的 `l.`/`r.` 一起替换，改为按单引号分段、只处理引号外；③ 分析工作区导出原本用隐藏 form 提交，服务端报错时浏览器会跳到 JSON 页面，改为 `fetch` + `blob` 下载并在失败时提示。
+  - **ATTACH 评估（P6，未实现）**：本地 PG 17 / MySQL 8 容器 / SQLite 文件实测——只读 attach、跨源 JOIN、谓词下推均可用；Postgres 需三段名 `pg.public.t`，MySQL 是 `别名.库.表`；`postgres_scanner`/`mysql_scanner` 需联网安装；连接失败时 DuckDB 会把含明文密码的连接串写进异常文本，实现时必须自行脱敏。结论写在 `ANALYSIS.md` P6。
+  - **有意没做**：ATTACH 联邦直查（评估结论见 `ANALYSIS.md` P6，待定实现）；`analysis_export` 不开放成 MCP 工具（字节流对 agent 无意义，agent 要数据直接 `analysis_sql`）。
+
+- [x] 流程画布扩充 6 类 DuckDB 分析节点（2026-12-02，分支 `main`）：
+  - **落点只有一处**：`workflows.py::compile_graph` 是运行/预览/AI 生成三个入口共用的唯一编译器，所以新节点只需在这里产出正确的 `CREATE OR REPLACE VIEW`，其余链路（工作区建视图、逐节点预览、运行详情、AI 回喂校验）自动获得能力。六类节点全部编译为 **VIEW**（`pivot` 因为列要动态算，仍是唯一编译成 TABLE 的节点）。
+  - **节点契约**（cfg 均来自画布编辑面板）：
+    - `window`：`{partition?, order_by?, exprs, qualify?}`；`exprs` 按**换行**切，每行「表达式 [AS 别名]」，系统统一补 `OVER (PARTITION BY … ORDER BY …)`；没有别名时自动给 `win_1/win_2…`。别名取**最后一个** ` AS `（贪婪），因此表达式里写 `CAST(x AS INT)` 会被误切，页面上提示改用 `x::INT`。`qualify` 原样生成 `QUALIFY …`。
+    - `timeseries`：`{time_col, grain, group?, aggs}`；桶 = `date_trunc(grain, "time_col") AS "time_col"`，`GROUP BY` 写**表达式**而不是序号（序号在带 group 时容易错位），末步 `ORDER BY 1`。grain 白名单 `second/minute/hour/day/week/month/quarter/year`。
+    - `asof_join`：`{kind, on, select?}`；端口 `in_1` = 左/事实表（SQL 别名 `a`）、`in_2` = 右/参照表（别名 `b`）——**沿用 join 节点的端口命名**，不再用旧的 `left/right`。`kind` 只认 `INNER|ASOF`（`ASOF JOIN`）与 `LEFT|ASOF LEFT`（`ASOF LEFT JOIN`），`select` 默认 `a.*, b.*`。
+    - `unpivot`：`{cols, name_col?, value_col?}`；`UNPIVOT (SELECT * FROM 上游) ON <cols> INTO NAME "…" VALUE "…"`，两个新列名过 `_validate_ident`（防注入/防与源列重名）。
+    - `quality`：`{cols}`；每列 `UNION ALL` 一行，列固定 `column_name, data_type, rows, nulls, null_pct, distinct_count, min, max`（min/max 统一 `::VARCHAR`，否则各列类型不同无法 UNION）。
+    - `sample`：`{mode, value, method?}`；`USING SAMPLE n ROWS` 或 `USING SAMPLE p PERCENT (system|bernoulli)`，value 必须是正整数、百分比 ≤ 100。
+  - **旧别名兼容**：画布历史图与 AI 输出里可能有 `l./r.`，而编译器给两张表起的别名是 `a/b`。新增 `_translate_legacy_aliases()`（正则 `(?<![\w.$])[lr]\.(?=[A-Za-z_"*])`）在 join / asof_join 的 `on`/`select` 上做替换。第一次写漏了 lookahead 里的 `*`，`l.*` 不翻译，示例流程直接报 `Referenced table "l" not found`——已补 `*` 并有测试锁住。
+  - **注入收口**：`describe` 的列名原先直接嵌进 `'{c}'`，改走 `_sql_str()`；新节点的标识类参数（列名/别名/新列名）一律 `_validate_ident()` 或 `_sql_str()`，不允许把画布输入拼成裸 SQL 片段（表达式类字段本来就是自由 SQL，这是有意保留的逃生口）。
+  - **没做分桶节点**：DuckDB 没有 `width_bucket`/`bucket()`，硬做要自己拼 `floor(col/width)*width` 且 width 需要按列推断，价值不如「SQL 节点里写一行」——留给 SQL 节点。
+  - **前端**（`static/workflows.js`）：`nodeInPorts`/`normalizePort`/`portY`/`portTitle` 补 `asof_join`（两端口 + 端口说明「事实表/参照表」）；`typeLabel`/`nodeDesc`/`addNode` 补 6 类（prefix `win/ts/asof/unp/qual/smp`，各自默认 cfg）；顶栏 palette 追加 6 个按钮（`.wf-bp-bar` 本就有 `flex-wrap`）；编辑面板在 pivot 之后插入 6 个 `<template v-else-if>`，下拉选项由 `grainOptions`/`asofKindOptions`/`sampleModeOptions`/`sampleMethodOptions` 提供。
+  - **AI 契约**（`ai.py::WORKFLOW_FORMAT_DOC`）：整体重写（3175 字符），覆盖 18 类节点 + DuckDB 方言 + `in_1/in_2` 端口 + ASOF 的「ON 末条件必须是范围比较」+ 两条示例链。原来只教 6 类、还在教 `left/right`，模型生成的 asof 图会直接编译失败。
+  - **测试**（`tests/test_analysis.py`）：`test_compile_advanced_nodes`（六类节点的 SQL 形状）、`test_advanced_nodes_execute_in_duckdb`（裸 DuckDB 建 trades/quotes 跑编译产物验语义：窗口每组 1 行、时序分桶、ASOF 命中当时最新报价、逆透视行数翻倍、质量每列一行、采样行数）、`test_compile_advanced_node_errors`（11 条非法输入）、`test_advanced_nodes_end_to_end_in_workspace`（走 service：保存图 → 运行 → 每个中间节点在工作区里都是可查视图）。**1384 passed / 19 skipped**。
+  - **联调坑**：DuckDB 对 `date_trunc('day', '2026-01-03 00:00:00')` 不会隐式选重载（`Could not choose a best candidate function`），VARCHAR 时间列必须先 `CAST(... AS TIMESTAMP)`——端到端测试里因此多一个 sql 节点做类型转换，页面提示也写了这条。
+  - **浏览器验证**：8201 临时实例，顶栏 18 个按钮齐全、六个新节点逐个加上画布、`dblclick` 打开面板后字段全部渲染、无 Vue 报错；console 里唯一的 400 是「孤立节点不允许保存」（既有校验，加任何节点不连线都会触发）。
+
 - [x] 流程运行留痕 + AI 助手模型列表 + 体检弹窗重做（2026-11-13，分支 `feat/ai-graph-checkup`）：
   - **流程运行留痕图**：`workflow_run` 加 `graph_snap` 列（老库自动 ALTER，空串 = 脚本式流程/没图），`WorkflowRunStore.finish()` 收尾时连同 `steps` 一起落库；快照由 `service._workflow_graph_snap(name)` 从 `analysis_workflow.graph` 原样取 JSON——**取的是运行开始前画布上的那份图**，不是跑完再读（跑的过程中有人改画布，留痕就不再是「当时跑的图」）。入口是 `service.workflow_run`（agent 手工/定时都走它）与 workflow 画布的异步 run 两处，都没绕开。运行详情页把 `graph_snap` 喂给已有的 `wf-blueprint` 组件（它本来就有 `nodeStatus` prop 与 `st-ok/st-err/st-running` 样式），**没有新写一套染色逻辑**；节点状态从运行记录的 `steps[].node/ok` 折算，运行详情页同时关掉编辑工具栏（看历史不该能改图）。另加 `GET /admin/workflows/runs/{id}/graph` JSON 端点给需要单独取图的调用方。
   - **AI 助手配置**（`service.ai_probe` / `ai_model_list` + 设置页两个按钮）：CLI 型 provider（claude/codex）只做**可执行文件检查**（`os.path.isfile` + `os.access(X_OK)`），**不执行 CLI**——它可能卡在 TTY 等待上，一次探测就把设置页拖死。API 型走 `GET {base}/v1/models`：Anthropic 用 `x-api-key` + `anthropic-version`，OpenAI 兼容格式用 `Authorization: Bearer`，key 从 `_resolve_api_key` 取（keyring / env 引用，**页面不回显、返回值不含 key**）。模型下拉用原生 `<datalist>` + `list=`（可手填也能选，不引入新组件），刷新按钮单独拉列表；凭据不可用时下拉留空并提示手填，**手填路径必须一直保留**——否则 keyring 没配好的人就彻底改不了模型。错误文案不再重复拼「可手动填写模型名」后缀（两个入口各拼一次，页面上出现两遍）。

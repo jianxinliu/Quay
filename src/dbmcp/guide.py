@@ -120,7 +120,8 @@ Follow this order, don't skip steps:
    location with code, never read the file content into context.**
 3. **Need multi-step processing / a cross-source JOIN** → the analysis workbench (local
    DuckDB sandbox): `analysis_import` snapshots each source's query result into a
-   workspace dataset → `analysis_sql` freely JOINs/aggregates/creates VIEWs inside the
+   workspace dataset (or `analysis_import_file` loads a local CSV/Parquet/JSON file,
+   directory, or glob) → `analysis_sql` freely JOINs/aggregates/creates VIEWs inside the
    workspace (no approval needed for the sandbox), bringing back only the small final
    result. **This is the correct way to do a cross-database JOIN** — not pulling both
    sides back and joining them yourself.

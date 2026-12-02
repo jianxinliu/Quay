@@ -91,6 +91,54 @@ register({
         "透视节点「{name}」缺少 on（透视列）或 using（聚合表达式）",
         "Pivot node \"{name}\" is missing on (the pivot column) or using (the aggregation expression)",
     ),
+    "workflow.window_missing_exprs": (
+        "窗口节点「{name}」缺少窗口表达式（exprs，每行一个，可写「表达式 AS 别名」）",
+        "Window node \"{name}\" is missing window expressions "
+        "(exprs, one per line, optionally \"expression AS alias\")",
+    ),
+    "workflow.timeseries_missing_col": (
+        "时间序列节点「{name}」缺少时间列（time_col）",
+        "Time-series node \"{name}\" is missing the time column (time_col)",
+    ),
+    "workflow.timeseries_invalid_grain": (
+        "时间序列节点「{name}」的粒度 {grain} 无效（可选 second/minute/hour/day/week/month/quarter/year）",
+        "Time-series node \"{name}\" has an invalid grain {grain} "
+        "(second/minute/hour/day/week/month/quarter/year)",
+    ),
+    "workflow.timeseries_missing_aggs": (
+        "时间序列节点「{name}」缺少聚合表达式（aggs，如 sum(amount) AS total）",
+        "Time-series node \"{name}\" is missing aggregation expressions (aggs, e.g. sum(amount) AS total)",
+    ),
+    "workflow.asof_join_needs_two_inputs": (
+        "ASOF JOIN 节点「{name}」需要恰好两个输入（in_1 左表、in_2 右表）",
+        "ASOF JOIN node \"{name}\" needs exactly two inputs (in_1 = left, in_2 = right)",
+    ),
+    "workflow.asof_join_missing_on": (
+        "ASOF JOIN 节点「{name}」缺少 ON 条件（a/b 引用两表，最后一个条件须为范围比较，如 a.ts >= b.ts）",
+        "ASOF JOIN node \"{name}\" is missing an ON condition "
+        "(reference a/b; the last condition must be a range comparison, e.g. a.ts >= b.ts)",
+    ),
+    "workflow.asof_join_kind_unsupported": (
+        "ASOF JOIN 类型 {kind} 不支持（可选 INNER / LEFT）",
+        "ASOF JOIN type {kind} is not supported (use INNER or LEFT)",
+    ),
+    "workflow.unpivot_missing_cols": (
+        "逆透视节点「{name}」缺少要展开的列（cols，用逗号分隔）",
+        "Unpivot node \"{name}\" is missing the columns to unfold (cols, comma-separated)",
+    ),
+    "workflow.bad_identifier": (
+        "「{name}」字段 {field} 不是合法标识符：{value}",
+        "\"{name}\" field {field} is not a valid identifier: {value}",
+    ),
+    "workflow.quality_missing_cols": (
+        "质量画像节点「{name}」需要指定要检查的列（cols，用逗号分隔）",
+        "Quality node \"{name}\" needs the columns to profile (cols, comma-separated)",
+    ),
+    "workflow.sample_invalid": (
+        "采样节点「{name}」的采样量无效：{value}（rows 用正整数，percent 用 0-100 的数）",
+        "Sample node \"{name}\" has an invalid sample size: {value} "
+        "(rows needs a positive integer; percent needs 0-100)",
+    ),
     "workflow.sql_node_empty": (
         "SQL 节点「{name}」内容为空",
         "SQL node \"{name}\" has no content",
@@ -229,6 +277,19 @@ def _row(row: sqlite3.Row) -> Workflow:
 #   percentile cfg: {col, quantiles, group?}    分位数：quantile_cont 展开为 p{Q*100} 列
 #   correlate  cfg: {cols}                      两两相关系数（Pearson corr()）
 #   pivot      cfg: {on, using, group?}         DuckDB 原生 PIVOT
+# 高级分析节点（同样是输入 1，DuckDB 强项）：
+#   window     cfg: {partition?, order_by?, exprs, qualify?}
+#                                              窗口函数（排名/累计/lag/lead），exprs 每行一个
+#                                              「表达式 [AS 别名]」，自动拼 OVER 子句；
+#                                              qualify 直接过滤窗口结果（不用套子查询）
+#   timeseries cfg: {time_col, grain, group?, aggs}
+#                                              时间粒度聚合（date_trunc），探索趋势/周期性
+#   asof_join  cfg: {kind, on, select?}         时序对齐 JOIN（每条记录匹配当时最新的那条），
+#                                              输入恰好 2 路（in_1/in_2，老 left/right 兼容）
+#   unpivot    cfg: {cols, name_col?, value_col?}
+#                                              宽表转长表（UNPIVOT ... INTO NAME ... VALUE）
+#   quality    cfg: {cols}                      数据质量画像：每列 nulls/null_pct/distinct/min/max
+#   sample     cfg: {mode, value, method?}      采样（rows/percent，system/bernoulli）
 # 非 source/file 节点编译为 CREATE OR REPLACE VIEW "节点名" AS ...，按拓扑序执行；
 # 中间结果都是工作区里的视图，可单独预览。
 
@@ -270,6 +331,62 @@ def _parse_quantiles(raw: str) -> list[float]:
         if 0.0 < v < 1.0:
             out.append(v)
     return out
+
+
+def _split_exprs(raw: str | None) -> list[str]:
+    """按行切分 SQL 表达式（每行一个）。
+
+    不能按逗号切：`lag(amount, 1)`、`round(x, 2)` 这类函数参数里就有逗号。
+    """
+    return [ln.strip().rstrip(",").strip()
+            for ln in (raw or "").splitlines() if ln.strip().rstrip(",").strip()]
+
+
+def _validate_ident(value: str, field: str, node_name: str) -> str:
+    """校验用户输入的列名/别名，防止拼进 SQL 的标识符位置（如 INTO NAME）被注入。"""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", value or ""):
+        raise WorkflowError(t("workflow.bad_identifier", name=node_name, field=field,
+                              value=repr(value)))
+    return value
+
+
+def _sql_str(value: str) -> str:
+    """把值转成 SQL 字符串字面量（单引号转义）。"""
+    return "'" + (value or "").replace("'", "''") + "'"
+
+
+_LEGACY_ALIAS_RE = re.compile(r"(?<![\w.$])[lr]\.(?=[A-Za-z_\"*])")
+
+
+def _translate_legacy_aliases(text: str) -> str:
+    """把两路 JOIN 历史写法里的 l./r. 别名翻译成 a./b.。
+
+    只替换「标识符起始处」（前一个字符不是标识符字符/点/美元符），避免误伤
+    `total.` 这类真实列名前缀；单引号字符串里的内容原样保留（`name = 'r.x'`
+    是字面量，不是别名引用）。
+    """
+    parts = text.split("'")
+    for i in range(0, len(parts), 2):  # 偶数段在引号外
+        parts[i] = _LEGACY_ALIAS_RE.sub(
+            lambda m: "a." if m.group(0)[0] == "l" else "b.", parts[i])
+    return "'".join(parts)
+
+
+def _window_expr(line: str, index: int, over: str) -> str:
+    """把「表达式 [AS 别名]」拼成「表达式 OVER (...) AS 别名」。
+
+    别名取最后一个 ` AS `（贪婪匹配），这样 `cast(x as int) as bucket` 也能正确切分；
+    若表达式含 CAST(... AS ...)，建议改写成 `x::INT`，或显式写别名避免歧义。
+    """
+    m = re.match(r"^(?P<expr>.+)\s+AS\s+(?P<alias>[A-Za-z_][A-Za-z0-9_]*)\s*$", line, re.IGNORECASE)
+    if m:
+        expr, alias = m.group("expr").strip(), m.group("alias")
+    else:
+        expr, alias = line, f"win_{index}"
+    return f"{expr}{over} AS {_q(alias)}"
+
+
+_WINDOW_GRAINS = ("second", "minute", "hour", "day", "week", "month", "quarter", "year")
 
 
 def compile_graph(graph: dict) -> dict:
@@ -387,12 +504,9 @@ def compile_graph(graph: dict) -> dict:
             default_cols = ", ".join(f"{aliases[i]}.*" for i in range(n))
             # 两路兼容：用户老配置里 SELECT 可能写 "l.*, r.*"，替换成 a.*/b.*
             raw_cols = (cfg.get("select") or default_cols).strip()
-            if n == 2 and ("l." in raw_cols or "r." in raw_cols):
-                raw_cols = raw_cols.replace("l.", "a.").replace("r.", "b.")
-            cols = raw_cols
+            cols = _translate_legacy_aliases(raw_cols) if n == 2 else raw_cols
             # 两路兼容：ON 里的 l./r. 也翻译成 a./b.
-            if n == 2 and ("l." in on or "r." in on):
-                on = on.replace("l.", "a.").replace("r.", "b.")
+            on = _translate_legacy_aliases(on) if n == 2 else on
             # 组装 SQL。SQL 里每个 JOIN 必须有自己的 ON 子句（DuckDB/标准 SQL）；
             # 用户只填一段整体 ON，方案：中间的 N-2 个 JOIN 都填 ON TRUE 占位，
             # 用户整段 ON 放最后一个 JOIN 后。语义等价、DuckDB 优化器会合并处理。
@@ -431,7 +545,7 @@ def compile_graph(graph: dict) -> dict:
             def _row(c: str) -> str:
                 qc = _qcol(c)
                 # 强转 DOUBLE 避免 UNION 不同数值类型时报错（varchar 列 avg/stddev 本就非法，就该报错）
-                return (f"SELECT '{c}' AS column_name, "
+                return (f"SELECT {_sql_str(c)} AS column_name, "
                         f"count({qc}) AS n, "
                         f"count(*) - count({qc}) AS nulls, "
                         f"min({qc})::DOUBLE AS min, "
@@ -502,6 +616,152 @@ def compile_graph(graph: dict) -> dict:
             # DuckDB 限制：动态透视（列值从数据推断）不能进 VIEW；用 TABLE 存物化结果
             steps.append({"node": nid, "name": name,
                           "sql": f"CREATE OR REPLACE TABLE {_q(name)} AS {sql}"})
+            last_view = name
+        elif typ == "window":
+            up = _one_input(n)
+            exprs = _split_exprs(cfg.get("exprs"))
+            if not exprs:
+                raise WorkflowError(t("workflow.window_missing_exprs", name=name))
+            partition = (cfg.get("partition") or "").strip()
+            order_by = (cfg.get("order_by") or "").strip()
+            clauses = []
+            if partition:
+                clauses.append(f"PARTITION BY {partition}")
+            if order_by:
+                clauses.append(f"ORDER BY {order_by}")
+            over = f" OVER ({' '.join(clauses)})" if clauses else " OVER ()"
+            win_cols = ", ".join(_window_expr(e, i + 1, over) for i, e in enumerate(exprs))
+            sql = f"SELECT *, {win_cols} FROM {_q(up['name'])}"
+            # QUALIFY 是 DuckDB 的窗口结果过滤（同一 SELECT 里可直接引用窗口别名），
+            # 省掉「窗口算完再套一层子查询」的样板 SQL。
+            qualify = (cfg.get("qualify") or "").strip()
+            if qualify:
+                sql += f" QUALIFY {qualify}"
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS {sql}"})
+            last_view = name
+        elif typ == "timeseries":
+            up = _one_input(n)
+            time_col = (cfg.get("time_col") or "").strip()
+            if not time_col:
+                raise WorkflowError(t("workflow.timeseries_missing_col", name=name))
+            grain = (cfg.get("grain") or "day").strip().lower()
+            if grain not in _WINDOW_GRAINS:
+                raise WorkflowError(t("workflow.timeseries_invalid_grain", name=name,
+                                      grain=repr(grain)))
+            aggs = (cfg.get("aggs") or "").strip()
+            if not aggs:
+                raise WorkflowError(t("workflow.timeseries_missing_aggs", name=name))
+            group = (cfg.get("group") or "").strip()
+            bucket = f"date_trunc({_sql_str(grain)}, {_qcol(time_col)})"
+            select = [f"{bucket} AS {_qcol(time_col)}"]
+            group_by = [bucket]
+            if group:
+                select.append(group)
+                group_by.append(group)
+            select.append(aggs)
+            sql = (f"SELECT {', '.join(select)} FROM {_q(up['name'])}"
+                   f" GROUP BY {', '.join(group_by)} ORDER BY 1")
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS {sql}"})
+            last_view = name
+        elif typ == "asof_join":
+            # ASOF JOIN：按「最后一个条件之前都相等、最后一个为范围」对齐两表，
+            # 典型用途是「每条交易匹配当时最新的报价」。端口 in_1 左表 / in_2 右表。
+            ports = dict(inputs[nid])
+            if "left" in ports and "in_1" not in ports:
+                ports["in_1"] = ports.pop("left")
+            if "right" in ports and "in_2" not in ports:
+                ports["in_2"] = ports.pop("right")
+            left_id, right_id = ports.get("in_1"), ports.get("in_2")
+            if not left_id or not right_id:
+                raise WorkflowError(t("workflow.asof_join_needs_two_inputs", name=name))
+            on = (cfg.get("on") or "").strip()
+            if not on:
+                raise WorkflowError(t("workflow.asof_join_missing_on", name=name))
+            kind = (cfg.get("kind") or "INNER").strip().upper()
+            if kind in ("INNER", "ASOF"):
+                keyword = "ASOF JOIN"
+            elif kind in ("LEFT", "ASOF LEFT"):
+                keyword = "ASOF LEFT JOIN"
+            else:
+                raise WorkflowError(t("workflow.asof_join_kind_unsupported", kind=repr(kind)))
+            select = (cfg.get("select") or "a.*, b.*").strip()
+            # 与 join 节点一致：老写法 l./r. 翻译成 a./b.
+            select = _translate_legacy_aliases(select)
+            on = _translate_legacy_aliases(on)
+            sql = (f"SELECT {select} FROM {_q(nodes[left_id]['name'])} a"
+                   f" {keyword} {_q(nodes[right_id]['name'])} b ON ({on})")
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS {sql}"})
+            last_view = name
+        elif typ == "unpivot":
+            up = _one_input(n)
+            cols = _split_cols(cfg.get("cols"))
+            if not cols:
+                raise WorkflowError(t("workflow.unpivot_missing_cols", name=name))
+            name_col = _validate_ident((cfg.get("name_col") or "metric").strip(), "name_col", name)
+            value_col = _validate_ident((cfg.get("value_col") or "value").strip(),
+                                        "value_col", name)
+            on_cols = ", ".join(_qcol(c) for c in cols)
+            sql = (f"UNPIVOT (SELECT * FROM {_q(up['name'])}) ON {on_cols}"
+                   f" INTO NAME {_q(name_col)} VALUE {_q(value_col)}")
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS {sql}"})
+            last_view = name
+        elif typ == "quality":
+            up = _one_input(n)
+            cols = _split_cols(cfg.get("cols"))
+            if not cols:
+                raise WorkflowError(t("workflow.quality_missing_cols", name=name))
+
+            def _quality_row(c: str) -> str:
+                qc = _qcol(c)
+                return (
+                    f"SELECT {_sql_str(c)} AS column_name,"
+                    f" typeof(min({qc})) AS data_type,"
+                    f" count(*) AS rows,"
+                    f" count(*) - count({qc}) AS nulls,"
+                    f" round(100.0 * (count(*) - count({qc}))"
+                    f" / nullif(count(*), 0), 2) AS null_pct,"
+                    f" count(DISTINCT {qc}) AS distinct_count,"
+                    f" min({qc})::VARCHAR AS min,"
+                    f" max({qc})::VARCHAR AS max"
+                    f" FROM {_q(up['name'])}"
+                )
+
+            sql = "\nUNION ALL\n".join(_quality_row(c) for c in cols)
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS ({sql})"})
+            last_view = name
+        elif typ == "sample":
+            up = _one_input(n)
+            mode = (cfg.get("mode") or "rows").strip().lower()
+            raw_value = str(cfg.get("value") if cfg.get("value") is not None else "").strip()
+            if mode == "percent":
+                try:
+                    pct = float(raw_value)
+                except ValueError:
+                    pct = -1.0
+                if not 0 < pct <= 100:
+                    raise WorkflowError(t("workflow.sample_invalid", name=name,
+                                          value=repr(raw_value)))
+                method = (cfg.get("method") or "system").strip().lower()
+                if method not in ("system", "bernoulli"):
+                    method = "system"
+                sample_sql = f"USING SAMPLE {pct:g} PERCENT ({method})"
+            else:
+                try:
+                    count = int(raw_value)
+                except ValueError:
+                    count = -1
+                if count <= 0:
+                    raise WorkflowError(t("workflow.sample_invalid", name=name,
+                                          value=repr(raw_value)))
+                sample_sql = f"USING SAMPLE {count} ROWS"
+            sql = f"SELECT * FROM {_q(up['name'])} {sample_sql}"
+            steps.append({"node": nid, "name": name,
+                          "sql": f"CREATE OR REPLACE VIEW {_q(name)} AS {sql}"})
             last_view = name
         elif typ == "sql":
             raw = (cfg.get("sql") or "").strip().rstrip(";")

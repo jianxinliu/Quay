@@ -70,22 +70,25 @@
       for (var i = 1; i <= joinPortsN(node); i++) arr.push("in_" + i);
       return arr;
     }
+    // ASOF JOIN 固定两路：in_1 左表（事实）、in_2 右表（参照）
+    if (node.type === "asof_join") return ["in_1", "in_2"];
     return ["in"];
   }
   function normalizePort(node, port) {
     // 老图 join 端口 left/right → in_1/in_2，用于连线渲染
-    if (node.type !== "join") return port || "in";
+    if (node.type !== "join" && node.type !== "asof_join") return port || "in";
     if (port === "left") return "in_1";
     if (port === "right") return "in_2";
+    if (node.type === "asof_join") return port === "in_2" ? "in_2" : "in_1";
     return port || "in_1";
   }
   function portY(node, port) {
     // 输入口按序号均匀分布节点左缘（节点高 40px）
     if (port === "out") return node.y + NODE_H / 2;
-    if (node.type === "join") {
+    if (node.type === "join" || node.type === "asof_join") {
       var p = normalizePort(node, port);
       var idx = parseInt(p.split("_")[1], 10) || 1;
-      var n = joinPortsN(node);
+      var n = node.type === "asof_join" ? 2 : joinPortsN(node);
       var step = NODE_H / (n + 1);
       return node.y + step * idx;
     }
@@ -115,12 +118,14 @@
         return { source: "取数", file: "文件", filter: "过滤", join: "JOIN",
                  aggregate: "聚合", sql: "SQL", output: "输出",
                  describe: "描述", distinct: "去重", percentile: "分位",
-                 correlate: "相关", pivot: "透视" }[t] || t;
+                 correlate: "相关", pivot: "透视", window: "窗口",
+                 timeseries: "时序", asof_join: "ASOF", unpivot: "逆透视",
+                 quality: "质量", sample: "采样" }[t] || t;
       },
       nodeDesc: function (n) {
         var c = n.cfg || {};
         if (n.type === "source") return c.conn ? c.conn + (c.sql ? " · " + c.sql : "") : "（选连接）";
-        if (n.type === "file") return c.path || "（选文件）";
+        if (n.type === "file") return c.path || "（填路径或目录）";
         if (n.type === "filter") return c.where ? "WHERE " + c.where : "（填条件）";
         if (n.type === "join") {
           var kind = c.kind || "INNER";
@@ -138,13 +143,29 @@
         if (n.type === "correlate") return "相关 " + (c.cols || "（选列）");
         if (n.type === "pivot")
           return "PIVOT " + (c.on || "?") + " USING " + (c.using || "?");
+        if (n.type === "window")
+          return (c.partition ? "PARTITION " + c.partition : "全局")
+               + (c.order_by ? " · ORDER " + c.order_by : "")
+               + (c.qualify ? " · QUALIFY " + c.qualify : "");
+        if (n.type === "timeseries")
+          return (c.time_col || "?") + " · " + (c.grain || "day")
+               + (c.group ? " · BY " + c.group : "");
+        if (n.type === "asof_join")
+          return (c.kind || "INNER") + " · ASOF" + (c.on ? " ON " + c.on : "（填 ON）");
+        if (n.type === "unpivot") return c.cols ? "逆透视 " + c.cols : "逆透视（选列）";
+        if (n.type === "quality") return c.cols ? "质量画像 " + c.cols : "质量画像（选列）";
+        if (n.type === "sample")
+          return "采样 " + (c.value === undefined || c.value === "" ? "?" : c.value)
+               + (c.mode === "percent" ? "%" : " 行");
         return "";
       },
       addNode: function (type) {
         var prefix = { source: "src", file: "file", filter: "flt", join: "join",
                        aggregate: "agg", sql: "sql", output: "out",
                        describe: "desc", distinct: "dist", percentile: "pct",
-                       correlate: "corr", pivot: "pv" }[type] || "n";
+                       correlate: "corr", pivot: "pv", window: "win",
+                       timeseries: "ts", asof_join: "asof", unpivot: "unp",
+                       quality: "qual", sample: "smp" }[type] || "n";
         var i = 1;
         var names = {};
         (this.graph.nodes || []).forEach(function (n) { names[n.name] = 1; });
@@ -158,6 +179,12 @@
                 : type === "percentile" ? { col: "", quantiles: "0.25,0.5,0.75,0.95", group: "" }
                 : type === "correlate" ? { cols: "" }
                 : type === "pivot" ? { on: "", using: "sum(amount)", group: "" }
+                : type === "window" ? { partition: "", order_by: "", exprs: "", qualify: "" }
+                : type === "timeseries" ? { time_col: "", grain: "day", group: "", aggs: "" }
+                : type === "asof_join" ? { kind: "INNER", on: "", select: "" }
+                : type === "unpivot" ? { cols: "", name_col: "metric", value_col: "value" }
+                : type === "quality" ? { cols: "" }
+                : type === "sample" ? { mode: "rows", value: 100, method: "system" }
                 : {};
         var count = (this.graph.nodes || []).length;
         this.graph.nodes = (this.graph.nodes || []).concat([{
@@ -273,6 +300,10 @@
       },
       nodeInPorts: nodeInPorts,
       portTitle: function (node, port) {
+        if (node.type === "asof_join") {
+          return normalizePort(node, port) === "in_2"
+            ? "输入 2（SQL 别名 b，参照表）" : "输入 1（SQL 别名 a，事实表）";
+        }
         if (node.type !== "join") return "输入";
         var normalized = normalizePort(node, port);
         var idx = parseInt(normalized.split("_")[1], 10) || 1;
@@ -286,7 +317,7 @@
       // 顶栏
       + '<div class="wf-bp-bar" v-if="!readonly">'
       +   '<button class="dg-btn" @click="addNode(\'source\')" title="从任意连接取数为数据集">＋取数</button>'
-      +   '<button class="dg-btn" @click="addNode(\'file\')" title="导入本地 CSV/Parquet/JSON">＋文件</button>'
+      +   '<button class="dg-btn" @click="addNode(\'file\')" title="导入本地 CSV/Parquet/JSON（可为目录或通配）">＋文件</button>'
       +   '<button class="dg-btn" @click="addNode(\'filter\')">＋过滤</button>'
       +   '<button class="dg-btn" @click="addNode(\'join\')">＋JOIN</button>'
       +   '<button class="dg-btn" @click="addNode(\'aggregate\')">＋聚合</button>'
@@ -295,6 +326,12 @@
       +   '<button class="dg-btn" @click="addNode(\'percentile\')" title="分位数（quantile_cont）">＋分位</button>'
       +   '<button class="dg-btn" @click="addNode(\'correlate\')" title="Pearson 相关系数（两两）">＋相关</button>'
       +   '<button class="dg-btn" @click="addNode(\'pivot\')" title="透视表（DuckDB PIVOT）">＋透视</button>'
+      +   '<button class="dg-btn" @click="addNode(\'window\')" title="窗口函数：排名/累计/lag/lead，可加 QUALIFY">＋窗口</button>'
+      +   '<button class="dg-btn" @click="addNode(\'timeseries\')" title="按时间粒度聚合（date_trunc）">＋时序</button>'
+      +   '<button class="dg-btn" @click="addNode(\'asof_join\')" title="ASOF JOIN：为每条记录匹配「当时最新」的一条">＋ASOF</button>'
+      +   '<button class="dg-btn" @click="addNode(\'unpivot\')" title="宽表转长表（UNPIVOT）">＋逆透视</button>'
+      +   '<button class="dg-btn" @click="addNode(\'quality\')" title="数据质量画像：空值率/基数/最值">＋质量</button>'
+      +   '<button class="dg-btn" @click="addNode(\'sample\')" title="采样（行数/百分比）">＋采样</button>'
       +   '<button class="dg-btn" @click="addNode(\'sql\')" title="自由 SQL（直接引用上游节点名）">＋SQL</button>'
       +   '<button class="dg-btn" @click="addNode(\'output\')">＋输出</button>'
       +   '<span class="wf-bp-hint">拖节点右缘圆点 → 下一节点左缘连线 · 点 ✕ 删连线 · 工作区 {{ (conn||"").split("/")[1] }}</span>'
@@ -419,6 +456,21 @@
                 { value: "RIGHT", label: "RIGHT" }, { value: "FULL", label: "FULL" }];
       },
       maxPorts: function () { return JOIN_MAX_PORTS; },
+      grainOptions: function () {
+        return ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+          .map(function (g) { return { value: g, label: g }; });
+      },
+      asofKindOptions: function () {
+        return [{ value: "INNER", label: "INNER（只保留匹配上的）" },
+                { value: "LEFT", label: "LEFT（保留左表全部记录）" }];
+      },
+      sampleModeOptions: function () {
+        return [{ value: "rows", label: "按行数" }, { value: "percent", label: "按百分比" }];
+      },
+      sampleMethodOptions: function () {
+        return [{ value: "system", label: "system（块级，快）" },
+                { value: "bernoulli", label: "bernoulli（行级）" }];
+      },
       // 以下几个 *Options 都是喂给 dg-select 的。节点配置面板里原来用的是原生 <select>，
       // 深色 IDE 里弹出列表是系统外观、和其它页对不上（查询台/Redis 早就统一用 dg-select）。
       whereColOptions: function () {
@@ -879,7 +931,7 @@
       +       '<template v-else-if="node.type===\'file\'">'
       +         '<div class="row"><label>文件路径</label>'
       +           '<input v-model="node.cfg.path" @change="persist" '
-      +             'placeholder="/path/data.csv（csv/parquet/json）"></div>'
+      +             'placeholder="/path/data.csv、/path/parts/ 或 /path/*.parquet"></div>'
       +       '</template>'
       // ---- filter 节点 ----
       +       '<template v-else-if="node.type===\'filter\'">'
@@ -965,6 +1017,85 @@
       +         '<div class="wf-hint" style="margin-top:6px">'
       +           '编译为 DuckDB 原生 <code>PIVOT</code>；透视列的每个不同值成为一列'
       +         '</div>'
+      +       '</template>'
+      // ---- window 节点 ----
+      +       '<template v-else-if="node.type===\'window\'">'
+      +         '<div class="row"><label>PARTITION BY（可选）</label>'
+      +           '<input v-model="node.cfg.partition" @change="persist" spellcheck="false"'
+      +             ' placeholder="channel, user_id"></div>'
+      +         '<div class="row"><label>ORDER BY（可选）</label>'
+      +           '<input v-model="node.cfg.order_by" @change="persist" spellcheck="false"'
+      +             ' placeholder="day"></div>'
+      +         '<div class="row"><label>窗口表达式（每行一个）</label>'
+      +           '<textarea v-model="node.cfg.exprs" @change="persist" rows="4" spellcheck="false"'
+      +             ' placeholder="row_number() AS rn&#10;sum(amount) AS running_total&#10;lag(amount, 1) AS prev_amount"></textarea></div>'
+      +         '<div class="row"><label>QUALIFY（可选，过滤窗口结果）</label>'
+      +           '<input v-model="node.cfg.qualify" @change="persist" spellcheck="false"'
+      +             ' placeholder="rn = 1"></div>'
+      +         '<div class="wf-hint" style="margin-top:6px">'
+      +           '每行一个「表达式 AS 别名」，系统自动补 <code>OVER (PARTITION BY … ORDER BY …)</code>；'
+      +           '类型转换写 <code>x::INT</code>'
+      +         '</div>'
+      +       '</template>'
+      // ---- timeseries 节点 ----
+      +       '<template v-else-if="node.type===\'timeseries\'">'
+      +         '<div class="row"><label>时间列</label>'
+      +           '<input v-model="node.cfg.time_col" @change="persist" spellcheck="false"'
+      +             ' placeholder="created_at"></div>'
+      +         '<div class="row"><label>粒度</label>'
+      +           '<dg-select :model-value="node.cfg.grain || \'day\'" :options="grainOptions"'
+      +             ' @update:model-value="v => { node.cfg.grain = v; persist(); }"/></div>'
+      +         '<div class="row"><label>分组列（可选）</label>'
+      +           '<input v-model="node.cfg.group" @change="persist" spellcheck="false"'
+      +             ' placeholder="channel"></div>'
+      +         '<div class="row"><label>聚合表达式</label>'
+      +           '<textarea v-model="node.cfg.aggs" @change="persist" rows="3" spellcheck="false"'
+      +             ' placeholder="sum(amount) AS revenue, count(*) AS n"></textarea></div>'
+      +       '</template>'
+      // ---- asof_join 节点 ----
+      +       '<template v-else-if="node.type===\'asof_join\'">'
+      +         '<div class="row"><label>类型</label>'
+      +           '<dg-select :model-value="node.cfg.kind || \'INNER\'" :options="asofKindOptions"'
+      +             ' @update:model-value="v => { node.cfg.kind = v; persist(); }"/></div>'
+      +         '<div class="row"><label>ON</label>'
+      +           '<input v-model="node.cfg.on" @change="persist" spellcheck="false"'
+      +             ' placeholder="a.sym = b.sym AND a.ts >= b.ts"></div>'
+      +         '<div class="row"><label>SELECT</label>'
+      +           '<input v-model="node.cfg.select" @change="persist" spellcheck="false"'
+      +             ' placeholder="留空即 a.*, b.*"></div>'
+      +         '<div class="wf-hint" style="margin-top:6px">'
+      +           '输入 1 = 事实表（a）、输入 2 = 参照表（b）；ON 最后一个条件须为范围比较'
+      +         '</div>'
+      +       '</template>'
+      // ---- unpivot 节点 ----
+      +       '<template v-else-if="node.type===\'unpivot\'">'
+      +         '<div class="row"><label>要展开的列（逗号分隔）</label>'
+      +           '<input v-model="node.cfg.cols" @change="persist" spellcheck="false"'
+      +             ' placeholder="q1, q2, q3"></div>'
+      +         '<div class="row"><label>名称列</label>'
+      +           '<input v-model="node.cfg.name_col" @change="persist" placeholder="metric"></div>'
+      +         '<div class="row"><label>值列</label>'
+      +           '<input v-model="node.cfg.value_col" @change="persist" placeholder="value"></div>'
+      +       '</template>'
+      // ---- quality 节点 ----
+      +       '<template v-else-if="node.type===\'quality\'">'
+      +         '<div class="row"><label>要画像的列（逗号分隔、必填）</label>'
+      +           '<input v-model="node.cfg.cols" @change="persist" spellcheck="false"'
+      +             ' placeholder="amount, status, user_id"></div>'
+      +         '<div class="wf-hint" style="margin-top:6px">'
+      +           '每列一行：<code>rows / nulls / null_pct / distinct_count / min / max</code>'
+      +         '</div>'
+      +       '</template>'
+      // ---- sample 节点 ----
+      +       '<template v-else-if="node.type===\'sample\'">'
+      +         '<div class="row"><label>采样方式</label>'
+      +           '<dg-select :model-value="node.cfg.mode || \'rows\'" :options="sampleModeOptions"'
+      +             ' @update:model-value="v => { node.cfg.mode = v; persist(); }"/></div>'
+      +         '<div class="row"><label>{{ node.cfg.mode === \'percent\' ? \'百分比（0-100）\' : \'行数\' }}</label>'
+      +           '<input type="number" v-model.number="node.cfg.value" @change="persist" placeholder="100"></div>'
+      +         '<div class="row" v-if="node.cfg.mode === \'percent\'"><label>抽样方法</label>'
+      +           '<dg-select :model-value="node.cfg.method || \'system\'" :options="sampleMethodOptions"'
+      +             ' @update:model-value="v => { node.cfg.method = v; persist(); }"/></div>'
       +       '</template>'
       // ---- sql 节点 ----
       +       '<template v-else-if="node.type===\'sql\'">'

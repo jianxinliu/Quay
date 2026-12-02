@@ -298,6 +298,33 @@ def mount(ctx: AdminContext) -> None:
             return JSONResponse({"ok": False, "error": f"{type(e).__name__}: {e}"})
         return JSONResponse({"ok": True, **out})
 
+    @mcp.custom_route("/admin/analysis/summarize", methods=["POST"])
+    @guard
+    async def _analysis_summarize(req: Request) -> JSONResponse:
+        f = await req.form()
+        try:
+            ws = _analysis_ws(str(f.get("conn") or ""))
+            out = await anyio.to_thread.run_sync(
+                service.analysis_summarize, ws, str(f.get("target") or ""), _caller(req))
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        return JSONResponse({"ok": True, **out})
+
+    @mcp.custom_route("/admin/analysis/export", methods=["POST"])
+    @guard
+    async def _analysis_export(req: Request) -> Response:
+        f = await req.form()
+        fmt = str(f.get("format") or "parquet").lower()
+        try:
+            ws = _analysis_ws(str(f.get("conn") or ""))
+            data, name = await anyio.to_thread.run_sync(
+                service.analysis_export, ws, str(f.get("target") or ""), fmt, _caller(req))
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        media = "application/octet-stream" if name.endswith(".parquet") else "text/csv; charset=utf-8"
+        return Response(data, media_type=media,
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
     @mcp.custom_route("/admin/sql/history", methods=["GET"])
     @guard
     async def _sql_history(req: Request) -> JSONResponse:

@@ -1780,6 +1780,45 @@ class DbmService:
         self.store.record(rec)
         return out
 
+    def analysis_summarize(
+        self, workspace: str, target: str, caller: CallerInfo, max_rows: int | None = None
+    ) -> dict:
+        """SUMMARIZE 列级画像（target 可以是数据集名，也可以是一段查询）。"""
+        from .analysis import MAX_RESULT_ROWS
+        store = self._require_analysis()
+        rec = self._analysis_record(workspace, "analysis_summarize", target, caller)
+        try:
+            out = store.summarize(workspace, target, max_rows or MAX_RESULT_ROWS)
+        except Exception as e:
+            rec.status = "error"
+            rec.detail = f"{type(e).__name__}: {e}"
+            self.store.record(rec)
+            raise
+        rec.status = "ok"
+        rec.row_count = out["row_count"]
+        self.store.record(rec)
+        return out
+
+    def analysis_export(
+        self, workspace: str, target: str, fmt: str, caller: CallerInfo
+    ) -> tuple[bytes, str]:
+        """导出数据集/查询结果为 Parquet 或 CSV，返回（内容, 建议文件名）。"""
+        import time
+        store = self._require_analysis()
+        suffix = (fmt or "parquet").lower().lstrip(".")
+        rec = self._analysis_record(workspace, "analysis_export", target, caller)
+        try:
+            data = store.export_bytes(workspace, target, suffix)
+        except Exception as e:
+            rec.status = "error"
+            rec.detail = f"{type(e).__name__}: {e}"
+            self.store.record(rec)
+            raise
+        rec.status = "ok"
+        rec.detail = f"{suffix} {len(data)} bytes"
+        self.store.record(rec)
+        return data, f"{workspace}-{time.strftime('%Y%m%d-%H%M%S')}.{suffix}"
+
     # ---------- 分析 workflow（保存取数配方 + 脚本，一键重跑）----------
 
     def _require_workflows(self):

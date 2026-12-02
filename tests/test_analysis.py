@@ -155,6 +155,100 @@ class TestService:
         service.analysis_sql("ws1", "DELETE FROM u WHERE age < 28", CALLER)  # 沙箱内 DELETE 直接执行
         assert service.analysis_sql("ws1", "SELECT count(*) FROM u", CALLER)["rows"][0][0] == 2
 
+    def test_import_directory_builds_view_and_summarizes(self, service, tmp_path):
+        """目录/glob 导入：多文件建 VIEW（跟着文件走），SUMMARIZE 一次出列级画像。"""
+        import duckdb
+        src = tmp_path / "parts"
+        src.mkdir()
+        for i in range(2):
+            con = duckdb.connect()
+            con.execute(f"COPY (SELECT {i} AS id, 'x' AS name) TO '{src}/p{i}.parquet'"
+                        " (FORMAT PARQUET)")
+            con.close()
+        out = service.analysis_import_file("ws_dir", "parts", str(src), CALLER)
+        assert out["rows"] == 2
+        ds = {d["name"]: d for d in service.analysis.list_datasets("ws_dir")}
+        assert ds["parts"]["type"] == "view"       # 多文件不物化
+        assert ds["parts"]["rows"] == 2
+        prov = {p["dataset"]: p for p in service.analysis.get_provenance("ws_dir")}
+        assert prov["parts"]["kind"] == "files" and prov["parts"]["files"] == 2
+        # 视图跟着文件走：再落一个分片，同一数据集立刻多一行
+        con = duckdb.connect()
+        con.execute(f"COPY (SELECT 9 AS id, 'y' AS name) TO '{src}/p2.parquet' (FORMAT PARQUET)")
+        con.close()
+        assert service.analysis_sql("ws_dir", "SELECT count(*) FROM parts",
+                                    CALLER)["rows"][0][0] == 3
+        sm = service.analysis_summarize("ws_dir", "parts", CALLER)
+        assert [r[0] for r in sm["rows"]] == ["id", "name"]
+
+    def test_import_glob_and_mixed_types(self, service, tmp_path):
+        d = tmp_path / "g"
+        d.mkdir()
+        (d / "a.parquet").write_bytes(b"")
+        (d / "b.csv").write_bytes(b"")
+        with pytest.raises(Exception, match="混了多种格式|mix"):
+            service.analysis_import_file("ws_g", "bad", str(d / "*"), CALLER)
+
+    def test_import_glob_with_single_match_is_a_view(self, service, tmp_path):
+        """目录/通配即使当前只匹配一个文件也建视图：后续分片来了不用重新导入。"""
+        import duckdb
+        d = tmp_path / "one"
+        d.mkdir()
+        con = duckdb.connect()
+        con.execute(f"COPY (SELECT 1 AS id) TO '{(d / 'p0.parquet').as_posix()}' (FORMAT PARQUET)")
+        con.close()
+        assert service.analysis_import_file("ws_one", "v", str(d / "*.parquet"), CALLER)["rows"] == 1
+        ov = {w["workspace"]: w for w in service.analysis_overview()}
+        kinds = {x["name"]: x["type"] for x in ov["ws_one"]["datasets"]}
+        assert kinds["v"] == "view"
+        con = duckdb.connect()
+        con.execute(f"COPY (SELECT 2 AS id) TO '{(d / 'p1.parquet').as_posix()}' (FORMAT PARQUET)")
+        con.close()
+        assert service.analysis_sql("ws_one", "SELECT count(*) FROM v", CALLER)["rows"][0][0] == 2
+
+    def test_export_parquet_and_csv(self, service, tmp_path):
+        import duckdb
+        service.analysis_import("ws_exp", "u", "demo", "main", "SELECT * FROM users", CALLER)
+        data, name = service.analysis_export("ws_exp", "u", "parquet", CALLER)
+        assert name.endswith(".parquet")
+        f = tmp_path / "out.parquet"
+        f.write_bytes(data)
+        con = duckdb.connect()
+        assert con.execute("SELECT count(*) FROM read_parquet(?)",
+                           [str(f)]).fetchone()[0] == 3
+        con.close()
+        csv, name2 = service.analysis_export(
+            "ws_exp", "SELECT name FROM u ORDER BY name", "csv", CALLER)
+        assert name2.endswith(".csv")
+        lines = csv.decode().splitlines()
+        assert lines[0] == "name" and lines[1] == "alice"
+
+    def test_export_rejects_unknown_format(self, service):
+        service.analysis_import("ws_exp2", "u", "demo", "main", "SELECT * FROM users", CALLER)
+        with pytest.raises(Exception, match="parquet/csv"):
+            service.analysis_export("ws_exp2", "u", "xlsx", CALLER)
+
+    @pytest.mark.anyio
+    async def test_file_import_reachable_as_agent_capability(self, service, tmp_path):
+        """文件导入对 agent 走按需能力：list_capabilities 能看到，call_capability 能调。"""
+        from fastmcp import Client
+
+        from dbmcp.server import build_mcp
+
+        d = tmp_path / "cap"
+        d.mkdir()
+        (d / "part.csv").write_text("id,name\n1,alice\n2,bob\n", encoding="utf-8")
+        async with Client(build_mcp(service)) as client:
+            catalog = (await client.call_tool("list_capabilities", {})).data
+            assert any(item["name"] == "analysis_import_file" for item in catalog)
+            out = (await client.call_tool("call_capability", {
+                "name": "analysis_import_file",
+                "arguments": {"workspace": "ws_cap", "dataset": "part", "path": str(d)},
+            })).data
+            assert out["rows"] == 2
+        # 目录形态落成视图，可被后续 SQL 直接查
+        assert service.analysis_sql("ws_cap", "SELECT count(*) FROM part", CALLER)["rows"][0][0] == 2
+
 
 class TestWorkflow:
     @pytest.fixture
@@ -270,6 +364,19 @@ class TestGraph:
                        {"from": "b", "to": "j", "port": "right"}]}
         sql = compile_graph(g)["steps"][0]["sql"]
         assert 'FROM "o" a LEFT JOIN "u" b ON (a.uid = b.id)' in sql
+
+    def test_compile_join_keeps_string_literals_verbatim(self):
+        """别名翻译只动标识符：`'r.x'` 这类字面量不能被改成 `'b.x'`。"""
+        from dbmcp.workflows import compile_graph
+        g = {"nodes": [
+                _node("a", "source", "o", conn="p/c", sql="SELECT 1"),
+                _node("b", "source", "u", conn="p/c", sql="SELECT 1"),
+                _node("j", "join", "ou", kind="LEFT",
+                      on="l.uid = r.id AND r.note <> 'r.x'")],
+             "edges": [{"from": "a", "to": "j", "port": "left"},
+                       {"from": "b", "to": "j", "port": "right"}]}
+        sql = compile_graph(g)["steps"][0]["sql"]
+        assert "a.uid = b.id AND b.note <> 'r.x'" in sql
 
     def test_compile_join_two_way_new_ports(self):
         """新格式 in_1/in_2 端口 + a/b 别名。"""
@@ -418,6 +525,185 @@ class TestGraph:
         _fail("pivot", "缺少 on")                                    # on 必填
         _fail("pivot", "缺少 on", on="channel")                      # using 必填
 
+    def test_compile_advanced_nodes(self):
+        """六个高级分析节点（window/timeseries/asof_join/unpivot/quality/sample）的编译产物。"""
+        from dbmcp.workflows import compile_graph
+
+        def _single(node_kind: str, **cfg):
+            g = {"nodes": [
+                _node("a", "source", "t", conn="p/c", sql="SELECT * FROM t"),
+                _node("b", node_kind, "out", **cfg)],
+                 "edges": [{"from": "a", "to": "b", "port": "in"}]}
+            return compile_graph(g)["steps"][0]["sql"]
+
+        # window：exprs 每行一个表达式，系统拼 OVER；qualify 直接过滤窗口结果
+        sql = _single("window", partition="sym", order_by="ts",
+                      exprs="row_number() AS rn\nsum(qty) AS qty_sum",
+                      qualify="rn = 1")
+        assert 'row_number() OVER (PARTITION BY sym ORDER BY ts) AS "rn"' in sql
+        assert 'sum(qty) OVER (PARTITION BY sym ORDER BY ts) AS "qty_sum"' in sql
+        assert "QUALIFY rn = 1" in sql
+        # 无 partition/order_by 时退化为 OVER ()；无别名自动 win_N；无 qualify 不追加
+        sql = _single("window", exprs="row_number()")
+        assert 'row_number() OVER () AS "win_1"' in sql
+        assert "QUALIFY" not in sql
+
+        # timeseries：date_trunc 分桶 + 可选维度 + 聚合，GROUP BY 用表达式（不用序号）
+        sql = _single("timeseries", time_col="ts", grain="month", group="sym",
+                      aggs="sum(qty) AS qty")
+        assert 'date_trunc(\'month\', "ts") AS "ts"' in sql
+        assert 'GROUP BY date_trunc(\'month\', "ts"), sym' in sql
+        assert "ORDER BY 1" in sql
+
+        # asof_join：INNER/LEFT 两种 JOIN 关键字；老 l./r. 别名翻译为 a./b.
+        g = {"nodes": [
+                _node("l", "source", "trades", conn="p/c", sql="SELECT 1"),
+                _node("r", "source", "quotes", conn="p/c", sql="SELECT 1"),
+                _node("j", "asof_join", "aligned", kind="LEFT",
+                      on="l.sym = r.sym AND l.ts >= r.ts",
+                      select="l.id, r.bid")],
+             "edges": [{"from": "l", "to": "j", "port": "in_1"},
+                       {"from": "r", "to": "j", "port": "in_2"}]}
+        sql = compile_graph(g)["steps"][0]["sql"]
+        assert ('FROM "trades" a ASOF LEFT JOIN "quotes" b '
+                'ON (a.sym = b.sym AND a.ts >= b.ts)') in sql
+        assert sql.startswith('CREATE OR REPLACE VIEW "aligned" AS SELECT a.id, b.bid')
+        # 默认 INNER + a.*, b.*
+        g["nodes"][2]["cfg"] = {"on": "a.sym = b.sym AND a.ts >= b.ts"}
+        sql = compile_graph(g)["steps"][0]["sql"]
+        assert 'ASOF JOIN "quotes" b' in sql and " ASOF LEFT JOIN" not in sql
+        assert "SELECT a.*, b.*" in sql
+
+        # unpivot：可进 VIEW，列名过标识符校验
+        sql = _single("unpivot", cols="q1, q2", name_col="quarter", value_col="amount")
+        assert ('UNPIVOT (SELECT * FROM "t") ON "q1", "q2" '
+                'INTO NAME "quarter" VALUE "amount"') in sql
+
+        # quality：每列 UNION ALL 一行画像
+        sql = _single("quality", cols="a, b")
+        assert sql.count("UNION ALL") == 1
+        assert 'typeof(min("a"))' in sql
+        assert "AS nulls" in sql and "AS null_pct" in sql and "AS distinct_count" in sql
+
+        # sample：rows / percent（percent 默认 system，可切 bernoulli）
+        assert 'USING SAMPLE 100 ROWS' in _single("sample", mode="rows", value=100)
+        assert ('USING SAMPLE 12.5 PERCENT (bernoulli)'
+                in _single("sample", mode="percent", value="12.5", method="bernoulli"))
+        assert ('USING SAMPLE 10 PERCENT (system)'
+                in _single("sample", mode="percent", value=10))
+
+    def test_advanced_nodes_execute_in_duckdb(self):
+        """把编译产物交给真实 DuckDB 跑一遍：验证语义，而不只是语法。"""
+        duckdb = pytest.importorskip("duckdb")
+        from dbmcp.workflows import compile_graph
+
+        con = duckdb.connect()
+        con.execute("CREATE TABLE trades(id INT, sym VARCHAR, ts TIMESTAMP, px DOUBLE, qty INT)")
+        con.execute("""INSERT INTO trades VALUES
+            (1,'A','2026-01-01 10:00:00',10.0,5), (2,'A','2026-01-02 10:00:00',11.0,7),
+            (3,'B','2026-01-01 12:00:00',20.0,3), (4,'B','2026-01-05 12:00:00',21.5,9)""")
+        con.execute("CREATE TABLE quotes(sym VARCHAR, ts TIMESTAMP, bid DOUBLE)")
+        con.execute("""INSERT INTO quotes VALUES
+            ('A','2026-01-01 00:00:00',9.5), ('A','2026-01-02 00:00:00',10.8),
+            ('B','2026-01-01 00:00:00',19.0), ('B','2026-01-04 00:00:00',21.0)""")
+        # 编译产物的 source 节点名就是下游 FROM 的视图名，这里对应到本地表
+        con.execute('CREATE VIEW "v_trades" AS SELECT * FROM trades')
+        con.execute('CREATE VIEW "v_quotes" AS SELECT * FROM quotes')
+
+        def _src(nid: str, name: str, table: str) -> dict:
+            return _node(nid, "source", name, conn="p/c", sql=f"SELECT * FROM {table}")
+
+        graphs = [
+            {"nodes": [_src("s", "v_trades", "trades"),
+                       _node("w", "window", "ranked", partition="sym", order_by="ts",
+                             exprs="row_number() AS rn", qualify="rn = 1")],
+             "edges": [{"from": "s", "to": "w", "port": "in"}]},
+            {"nodes": [_src("s", "v_trades", "trades"),
+                       _node("t", "timeseries", "daily", time_col="ts", grain="day",
+                             group="sym", aggs="sum(qty) AS qty")],
+             "edges": [{"from": "s", "to": "t", "port": "in"}]},
+            {"nodes": [_src("l", "v_trades", "trades"), _src("r", "v_quotes", "quotes"),
+                       _node("j", "asof_join", "aligned", kind="LEFT",
+                             on="l.sym = r.sym AND l.ts >= r.ts",
+                             select="l.id, l.sym, r.bid")],
+             "edges": [{"from": "l", "to": "j", "port": "in_1"},
+                       {"from": "r", "to": "j", "port": "in_2"}]},
+            {"nodes": [_src("s", "v_trades", "trades"),
+                       _node("u", "unpivot", "long", cols="px, qty",
+                             name_col="metric", value_col="val")],
+             "edges": [{"from": "s", "to": "u", "port": "in"}]},
+            {"nodes": [_src("s", "v_trades", "trades"),
+                       _node("q", "quality", "profile", cols="sym, px")],
+             "edges": [{"from": "s", "to": "q", "port": "in"}]},
+            {"nodes": [_src("s", "v_trades", "trades"),
+                       _node("p", "sample", "small", mode="rows", value=2)],
+             "edges": [{"from": "s", "to": "p", "port": "in"}]},
+        ]
+        for g in graphs:
+            plan = compile_graph(g)
+            # 「预览」尾步是 SELECT，执行无副作用，一起跑
+            for step in plan["steps"]:
+                con.execute(step["sql"])
+
+        # window + QUALIFY：每组只剩排行第一的行
+        rows = con.execute('SELECT id, rn FROM "ranked" ORDER BY id').fetchall()
+        assert rows == [(1, 1), (3, 1)]
+        # timeseries：按天分桶后 A 的两天各一行
+        rows = con.execute('SELECT sym, qty FROM "daily" WHERE sym = \'A\' ORDER BY qty').fetchall()
+        assert rows == [("A", 5), ("A", 7)]
+        # asof：每条交易匹配「当时最新」的报价（而不是未来报价）
+        rows = con.execute('SELECT id, bid FROM "aligned" ORDER BY id').fetchall()
+        assert rows == [(1, 9.5), (2, 10.8), (3, 19.0), (4, 21.0)]
+        # unpivot：宽表 2 列 → 长表 2 倍行数
+        assert con.execute('SELECT count(*) FROM "long"').fetchone()[0] == 8
+        assert sorted(r[0] for r in con.execute('SELECT DISTINCT metric FROM "long"').fetchall()) \
+            == ["px", "qty"]
+        # quality：每列一行
+        rows = con.execute('SELECT column_name, rows, nulls FROM "profile" ORDER BY column_name').fetchall()
+        assert rows == [("px", 4, 0), ("sym", 4, 0)]
+        # sample：行数采样精确可控
+        assert con.execute('SELECT count(*) FROM "small"').fetchone()[0] == 2
+        con.close()
+
+    def test_compile_advanced_node_errors(self):
+        """高级分析节点参数缺失/非法时的清晰报错。"""
+        from dbmcp.workflows import WorkflowError, compile_graph
+
+        def _fail(node_kind: str, msg: str, **cfg):
+            g = {"nodes": [
+                _node("a", "source", "t", conn="p/c", sql="SELECT * FROM t"),
+                _node("b", node_kind, "out", **cfg)],
+                 "edges": [{"from": "a", "to": "b", "port": "in"}]}
+            with pytest.raises(WorkflowError, match=msg):
+                compile_graph(g)
+
+        _fail("window", "缺少窗口表达式")
+        _fail("timeseries", "缺少时间列", grain="day", aggs="sum(x)")
+        _fail("timeseries", "粒度", time_col="ts", grain="fortnight", aggs="sum(x)")
+        _fail("timeseries", "缺少聚合表达式", time_col="ts", grain="day")
+        _fail("unpivot", "缺少要展开的列")
+        _fail("unpivot", "不是合法标识符", cols="q1", name_col="bad name")
+        _fail("quality", "需要指定要检查的列")
+        _fail("sample", "采样量无效")                          # 缺 value
+        _fail("sample", "采样量无效", mode="rows", value="abc")
+        _fail("sample", "采样量无效", mode="rows", value=0)
+        _fail("sample", "采样量无效", mode="percent", value=101)
+
+        # asof_join 的三类错误（输入数、ON、kind）
+        def _asof(msg: str, cfg: dict, ports: int):
+            nodes = [_node("l", "source", "a", conn="p/c", sql="SELECT 1"),
+                     _node("r", "source", "b", conn="p/c", sql="SELECT 1"),
+                     _node("j", "asof_join", "jj", **cfg)]
+            edges = [{"from": "l", "to": "j", "port": "in_1"}]
+            if ports > 1:
+                edges.append({"from": "r", "to": "j", "port": "in_2"})
+            with pytest.raises(WorkflowError, match=msg):
+                compile_graph({"nodes": nodes, "edges": edges})
+
+        _asof("需要恰好两个输入", {"on": "a.x = b.x"}, 1)
+        _asof("缺少 ON 条件", {"kind": "LEFT"}, 2)
+        _asof("不支持", {"kind": "OUTER", "on": "a.x = b.x"}, 2)
+
     def test_compile_errors(self):
         from dbmcp.workflows import WorkflowError, compile_graph
         with pytest.raises(WorkflowError, match="为空"):
@@ -464,6 +750,76 @@ class TestGraph:
         # 中间节点是工作区里的视图，可单独预览
         prev = service.analysis_sql("ws1", "SELECT count(*) FROM adults", CALLER)
         assert prev["rows"][0][0] == 2
+
+    def test_advanced_nodes_end_to_end_in_workspace(self, service, tmp_path):
+        """6 类新节点不只要编译对：要在工作区里落成视图、跑出结果、能单独预览。
+
+        sqlite 的 users 没有时间列，用 datetime() 造文本时间再由 sql 节点 CAST 成
+        TIMESTAMP —— DuckDB 的 date_trunc 不做 VARCHAR 隐式转换。
+        """
+        from dbmcp.workflows import WorkflowStore
+        service.workflows = WorkflowStore(tmp_path / "wf.sqlite3")
+        g = {"nodes": [
+                _node("a", "source", "raw", conn="demo/main",
+                      sql="SELECT id, name, age, datetime('2026-01-01', '+' || id || ' days') AS ts_raw "
+                          "FROM users"),
+                _node("t", "sql", "typed",
+                      sql="SELECT id, name, age, CAST(ts_raw AS TIMESTAMP) AS ts FROM raw"),
+                _node("d", "timeseries", "daily", time_col="ts", grain="day",
+                      group="name", aggs="sum(age) AS age_sum, count(*) AS n"),
+                _node("w", "window", "ranked", partition="name", order_by="ts",
+                      exprs="row_number() AS rn\nsum(age_sum) AS running_age"),
+                _node("q", "quality", "profile", cols="name, age_sum, running_age"),
+                _node("s", "sample", "sampled", mode="rows", value=2),
+                _node("o", "output", "out", order_by="column_name", limit=100)],
+             "edges": [{"from": "a", "to": "t", "port": "in"},
+                       {"from": "t", "to": "d", "port": "in"},
+                       {"from": "d", "to": "w", "port": "in"},
+                       {"from": "w", "to": "q", "port": "in"},
+                       {"from": "w", "to": "s", "port": "in"},
+                       {"from": "q", "to": "o", "port": "in"}]}
+        service.workflow_save("adv", "ws_adv", "", CALLER, graph=g)
+        out = service.workflow_run("adv", CALLER)
+        assert out["ok"] is True, out["steps"]
+        assert all(s["ok"] for s in out["steps"]), out["steps"]
+        for view, expect_rows in [("daily", 3), ("ranked", 3), ("profile", 3), ("sampled", 2)]:
+            res = service.analysis_sql("ws_adv", f'SELECT count(*) FROM "{view}"', CALLER)
+            assert res["rows"][0][0] == expect_rows, view
+        # 输出是质量画像的每列一行，按列名排序
+        assert [r[0] for r in out["output"]["rows"]] == ["age_sum", "name", "running_age"]
+
+    def test_file_node_directory_end_to_end(self, service, tmp_path):
+        """画布的「文件」节点接受目录/通配：多文件落成跟着分片走的视图。
+
+        按天导出的分片目录追加文件后，重跑流程即可看到新数据，不必重新导入。
+        """
+        import duckdb
+        from dbmcp.workflows import WorkflowStore
+
+        parts = tmp_path / "parts"
+        parts.mkdir()
+
+        def write_part(i):
+            con = duckdb.connect()
+            target = (parts / f"p{i}.parquet").as_posix()
+            con.execute(f"COPY (SELECT {i} AS id, 'n{i}' AS name) TO '{target}' (FORMAT PARQUET)")
+            con.close()
+
+        write_part(0)
+        write_part(1)
+        service.workflows = WorkflowStore(tmp_path / "wf.sqlite3")
+        g = {"nodes": [
+                _node("f", "file", "raw", path=str(parts)),
+                _node("o", "output", "out", order_by="id", limit=100)],
+             "edges": [{"from": "f", "to": "o", "port": "in"}]}
+        service.workflow_save("files", "ws_files", "", CALLER, graph=g)
+        out = service.workflow_run("files", CALLER)
+        assert out["ok"] is True, out["steps"]
+        assert [r[0] for r in out["output"]["rows"]] == [0, 1]
+
+        write_part(2)
+        out2 = service.workflow_run("files", CALLER)
+        assert [r[0] for r in out2["output"]["rows"]] == [0, 1, 2]
 
     def test_run_traced_records_graph_snapshot_and_step_status(self, service, tmp_path):
         """agent / 后台手工触发的运行也要进运行历史，并存下这次跑的图 + 节点状态。
