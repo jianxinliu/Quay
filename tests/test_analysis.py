@@ -1141,6 +1141,49 @@ class TestGraph:
         finally:
             svc.close()
 
+    def test_seeded_business_examples_run(self, tmp_path):
+        """后加的三条业务示例必须开箱能跑：漏斗 / RFM 分层 / 日波动预警。"""
+        from dbmcp.approvals import ApprovalStore
+        from dbmcp.examples import (DOD_EXAMPLE_NAME, FUNNEL_EXAMPLE_NAME, RFM_EXAMPLE_NAME,
+                                    seed_examples)
+        from dbmcp.workflows import WorkflowStore
+        cfg = AppConfig.model_validate({"projects": {}})
+        svc = DbmService(cfg, AuditStore(tmp_path / "a.sqlite3"),
+                         ApprovalStore(tmp_path / "a.sqlite3"))
+        svc.analysis = AnalysisStore(tmp_path / "analysis")
+        svc.workflows = WorkflowStore(tmp_path / "wf.sqlite3")
+        try:
+            assert seed_examples(svc.workflows, tmp_path, svc.analysis) is True
+            names = {w.name for w in svc.workflows.list()}
+            assert {FUNNEL_EXAMPLE_NAME, RFM_EXAMPLE_NAME, DOD_EXAMPLE_NAME} <= names
+
+            fn = svc.workflow_run(FUNNEL_EXAMPLE_NAME, CALLER)
+            assert fn["ok"] is True, fn["steps"]
+            f_cols = fn["output"]["columns"]
+            steps = [r[f_cols.index("step")] for r in fn["output"]["rows"]]
+            assert steps == ["visit", "add_cart", "order", "pay"]     # 漏斗顺序固定
+            users = [r[f_cols.index("users")] for r in fn["output"]["rows"]]
+            assert users == sorted(users, reverse=True)               # 每层人数单调递减
+            assert fn["output"]["rows"][0][f_cols.index("pct_of_visit")] == 100.0
+
+            rfm = svc.workflow_run(RFM_EXAMPLE_NAME, CALLER)
+            assert rfm["ok"] is True, rfm["steps"]
+            r_cols = rfm["output"]["columns"]
+            segs = {r[r_cols.index("segment")] for r in rfm["output"]["rows"]}
+            assert segs == {"高价值", "成长", "一般", "流失风险"}
+            pct = sum(r[r_cols.index("user_pct")] for r in rfm["output"]["rows"])
+            assert 99.0 <= pct <= 101.0                               # 占比四舍五入后约等于 100
+
+            dod = svc.workflow_run(DOD_EXAMPLE_NAME, CALLER)
+            assert dod["ok"] is True, dod["steps"]
+            d_cols = dod["output"]["columns"]
+            assert dod["output"]["row_count"] > 0
+            assert all(abs(r[d_cols.index("dod_pct")]) >= 100 for r in dod["output"]["rows"])
+            outs = {o["name"]: o for o in dod["outputs"]}
+            assert outs["daily_trend"]["row_count"] > outs["alerts"]["row_count"]
+        finally:
+            svc.close()
+
     def test_seed_examples_upgrades_old_templates(self, tmp_path):
         """旧版示例（含取数节点、依赖连接）应被新模板覆盖，缺的示例补齐。"""
         from dbmcp.examples import EXAMPLE_NAMES, EXAMPLE_NAME, seed_examples

@@ -13,6 +13,9 @@
      窗口累计 → 输出（折线图）。
   3. 「时点关联（ASOF）」：取数 ×2 → ASOF JOIN（每笔成交匹配当时最近的报价）→ 输出。
   4. 「数据画像与宽表」：文件源（目录）→ 质量画像 / 聚合 + 逆透视 / 抽样 → 三个输出。
+  5. 「渠道漏斗转化」：事件文件 → 按步骤去重计数 → 窗口取首行与上一行 → 转化率 → 漏斗图。
+  6. 「用户分层（RFM）」：过滤已付订单 → 按用户聚合 R/F/M → 子查询算分档 → 占比 → 柱状图。
+  7. 「日销售波动预警」：按天汇总 → 窗口取前一日 → 算环比 → 过滤超过 40% 的日子 + 趋势折线。
 
 取数节点引用连接 `demo/shop`；换环境使用时在画布上点开取数节点改成自己的连接即可——
 模板价值在于结构。
@@ -29,7 +32,13 @@ EXAMPLE_NAME = "示例 · 渠道ROI分析"
 TS_EXAMPLE_NAME = "示例 · 时序趋势与窗口"
 ASOF_EXAMPLE_NAME = "示例 · 时点关联（ASOF）"
 PROFILE_EXAMPLE_NAME = "示例 · 数据画像与宽表"
-EXAMPLE_NAMES = (EXAMPLE_NAME, TS_EXAMPLE_NAME, ASOF_EXAMPLE_NAME, PROFILE_EXAMPLE_NAME)
+FUNNEL_EXAMPLE_NAME = "示例 · 渠道漏斗转化"
+RFM_EXAMPLE_NAME = "示例 · 用户分层（RFM）"
+DOD_EXAMPLE_NAME = "示例 · 日销售波动预警"
+EXAMPLE_NAMES = (EXAMPLE_NAME, TS_EXAMPLE_NAME, ASOF_EXAMPLE_NAME, PROFILE_EXAMPLE_NAME,
+                 FUNNEL_EXAMPLE_NAME, RFM_EXAMPLE_NAME, DOD_EXAMPLE_NAME)
+# 后加入的示例：老库升级时补装这几条，但用户手动删掉的早期示例不会被复活
+LATE_EXAMPLE_NAMES = (FUNNEL_EXAMPLE_NAME, RFM_EXAMPLE_NAME, DOD_EXAMPLE_NAME)
 
 EXAMPLE_WORKSPACE = "ws1"
 EXAMPLE_CONN = "demo/shop"                 # 示例连接（可选）：流程本身用文件节点，不依赖它
@@ -100,6 +109,29 @@ def _market_rows(seed: int = _DEMO_SEED + 7) -> tuple[list[tuple], list[tuple]]:
                 trades.append((tid, sym, ts, rnd.randint(1, 500), px))
                 tid += 1
     return quotes, trades
+
+
+_FUNNEL_STEPS = (("visit", 1.0), ("add_cart", 0.62), ("order", 0.42), ("pay", 0.78))
+
+
+def _event_rows(seed: int = _DEMO_SEED + 11) -> list[tuple]:
+    """确定性生成漏斗事件：访问 → 加购 → 下单 → 支付，每一级按比例流失。
+
+    同一用户的时间戳递增，保证「先进后出」的自然顺序；漏斗图各层人数才单调递减。
+    """
+    rnd = random.Random(seed)
+    rows: list[tuple] = []
+    for uid in range(1, 301):
+        day = f"2026-07-{rnd.randint(1, 28):02d}"
+        hh, mm = rnd.randint(8, 20), rnd.randint(0, 59)
+        for step, keep in _FUNNEL_STEPS:
+            if rnd.random() > keep:
+                break
+            rows.append((uid, step, f"{day} {hh:02d}:{mm:02d}:{rnd.randint(0, 59):02d}"))
+            mm = (mm + rnd.randint(1, 20)) % 60
+            if mm < 20:
+                hh = min(hh + 1, 23)
+    return rows
 
 
 def _ensure_market_tables(path: Path) -> None:
@@ -196,12 +228,14 @@ def seed_demo_files(data_dir: str | Path) -> dict[str, Path]:
         "quotes": base / "quotes.csv",
         "trades": base / "trades.csv",
         "cost": base / EXAMPLE_CSV_REL.split("/", 1)[1],
+        "events": base / "events.csv",
     }
     specs = {
         "orders": (["id", "uid", "channel", "amount", "status", "created_at"], orders),
         "customers": (["id", "name", "city", "active", "created_at"], customers),
         "quotes": (["sym", "ts", "price"], quotes),
         "trades": (["id", "sym", "ts", "qty", "px"], trades),
+        "events": (["uid", "step", "ts"], _event_rows()),
     }
     for key, (header, rows) in specs.items():
         if not paths[key].exists():
@@ -416,6 +450,132 @@ def profile_graph(parts_path: str) -> dict:
     }
 
 
+def funnel_graph(events_path: str) -> dict:
+    """渠道漏斗：访问 → 加购 → 下单 → 支付，算每一步的人数与相对上一步的转化率。
+
+    window 节点里 `first_value(users)` 取的是第一步（访问）人数——窗口按 ord 排序，
+    第一行就是访问层，比再套一层子查询更直接。
+    """
+    return {
+        "nodes": [
+            {"id": "n_ev", "type": "file", "name": "events", "x": 30, "y": 60,
+             "cfg": {"path": events_path}},
+            {"id": "n_steps", "type": "sql", "name": "funnel_users", "x": 260, "y": 60,
+             "cfg": {"sql": "SELECT step, count(DISTINCT uid) AS users,"
+                            " CASE step WHEN 'visit' THEN 1 WHEN 'add_cart' THEN 2"
+                            " WHEN 'order' THEN 3 WHEN 'pay' THEN 4 ELSE 9 END AS ord"
+                            " FROM events GROUP BY step"}},
+            {"id": "n_win", "type": "window", "name": "with_prev", "x": 490, "y": 60,
+             "cfg": {"order_by": "ord",
+                     "exprs": "first_value(users) AS visit_users\nlag(users) AS prev_users"}},
+            {"id": "n_rate", "type": "sql", "name": "funnel_rate", "x": 720, "y": 60,
+             "cfg": {"sql": "SELECT step, users, visit_users, prev_users,"
+                            " round(users * 100.0 / NULLIF(visit_users, 0), 1) AS pct_of_visit,"
+                            " round(users * 100.0 / NULLIF(prev_users, 0), 1) AS step_rate"
+                            " FROM with_prev ORDER BY ord"}},
+            {"id": "n_out", "type": "output", "name": "funnel", "x": 950, "y": 60,
+             "cfg": {"order_by": "", "limit": 100, "view": "chart",
+                     "chart": {"type": "funnel", "x": "step", "y": "users", "agg": ""}}},
+        ],
+        "edges": [
+            {"from": "n_ev", "to": "n_steps", "port": "in"},
+            {"from": "n_steps", "to": "n_win", "port": "in"},
+            {"from": "n_win", "to": "n_rate", "port": "in"},
+            {"from": "n_rate", "to": "n_out", "port": "in"},
+        ],
+    }
+
+
+def rfm_graph(orders_path: str) -> dict:
+    """用户分层（RFM）：把「最近一次购买 / 购买次数 / 累计金额」折算成分层标签。
+
+    分档放在子查询外层，因为同一层 SELECT 里不能引用刚算出的别名（recency_days）。
+    """
+    return {
+        "nodes": [
+            {"id": "n_orders", "type": "file", "name": "orders", "x": 30, "y": 60,
+             "cfg": {"path": orders_path}},
+            {"id": "n_paid", "type": "filter", "name": "paid_orders", "x": 260, "y": 60,
+             "cfg": {"where": "status = 'paid'"}},
+            {"id": "n_base", "type": "sql", "name": "rfm_base", "x": 490, "y": 60,
+             "cfg": {"sql": "SELECT uid, max(CAST(created_at AS TIMESTAMP)) AS last_buy,"
+                            " count(*) AS freq, round(sum(amount), 2) AS monetary"
+                            " FROM paid_orders GROUP BY uid"}},
+            {"id": "n_score", "type": "sql", "name": "rfm_score", "x": 720, "y": 60,
+             "cfg": {"sql": "SELECT uid, freq, monetary, last_buy, recency_days,"
+                            " CASE WHEN freq >= 7 AND monetary >= 2500 THEN '高价值'"
+                            "      WHEN freq >= 5 THEN '成长'"
+                            "      WHEN recency_days >= 15 THEN '流失风险'"
+                            "      ELSE '一般' END AS segment"
+                            " FROM (SELECT uid, freq, monetary, last_buy,"
+                            "   date_diff('day', last_buy,"
+                            "     (SELECT max(last_buy) FROM rfm_base)) AS recency_days"
+                            "   FROM rfm_base)"}},
+            {"id": "n_agg", "type": "aggregate", "name": "by_segment", "x": 950, "y": 60,
+             "cfg": {"group": "segment",
+                     "aggs": "count(*) AS users, round(sum(monetary), 2) AS revenue,"
+                             " round(avg(freq), 1) AS avg_orders"}},
+            {"id": "n_win", "type": "window", "name": "segment_total", "x": 1180, "y": 60,
+             "cfg": {"exprs": "sum(users) AS total_users"}},
+            {"id": "n_pct", "type": "sql", "name": "segment_share", "x": 1410, "y": 60,
+             "cfg": {"sql": "SELECT segment, users, revenue, avg_orders, total_users,"
+                            " round(users * 100.0 / total_users, 1) AS user_pct"
+                            " FROM segment_total ORDER BY revenue DESC"}},
+            {"id": "n_out", "type": "output", "name": "segments", "x": 1640, "y": 60,
+             "cfg": {"order_by": "", "limit": 100, "view": "chart",
+                     "chart": {"type": "bar", "x": "segment", "y": "users", "agg": ""}}},
+        ],
+        "edges": [
+            {"from": "n_orders", "to": "n_paid", "port": "in"},
+            {"from": "n_paid", "to": "n_base", "port": "in"},
+            {"from": "n_base", "to": "n_score", "port": "in"},
+            {"from": "n_score", "to": "n_agg", "port": "in"},
+            {"from": "n_agg", "to": "n_win", "port": "in"},
+            {"from": "n_win", "to": "n_pct", "port": "in"},
+            {"from": "n_pct", "to": "n_out", "port": "in"},
+        ],
+    }
+
+
+def dod_graph(orders_path: str) -> dict:
+    """日销售波动预警：按天汇总后和前一天比，波动超过 100%（翻倍或腰斩）的日子单独列出来。"""
+    return {
+        "nodes": [
+            {"id": "n_orders", "type": "file", "name": "orders", "x": 30, "y": 60,
+             "cfg": {"path": orders_path}},
+            {"id": "n_ts", "type": "sql", "name": "paid_orders", "x": 260, "y": 60,
+             "cfg": {"sql": "SELECT CAST(created_at AS TIMESTAMP) AS ts, amount"
+                            " FROM orders WHERE status = 'paid'"}},
+            {"id": "n_daily", "type": "timeseries", "name": "daily", "x": 490, "y": 60,
+             "cfg": {"time_col": "ts", "grain": "day",
+                     "aggs": "count(*) AS orders_n, round(sum(amount), 2) AS revenue"}},
+            {"id": "n_prev", "type": "window", "name": "with_prev", "x": 720, "y": 60,
+             "cfg": {"order_by": "ts", "exprs": "lag(revenue) AS prev_revenue"}},
+            {"id": "n_delta", "type": "sql", "name": "dod_delta", "x": 950, "y": 60,
+             "cfg": {"sql": "SELECT ts, orders_n, revenue, prev_revenue,"
+                            " round((revenue - prev_revenue) * 100.0"
+                            "       / NULLIF(prev_revenue, 0), 1) AS dod_pct"
+                            " FROM with_prev WHERE prev_revenue IS NOT NULL"}},
+            {"id": "n_alert", "type": "filter", "name": "big_swings", "x": 1180, "y": 60,
+             "cfg": {"where": "abs(dod_pct) >= 100"}},
+            {"id": "n_out", "type": "output", "name": "alerts", "x": 1410, "y": 60,
+             "cfg": {"order_by": "ts", "limit": 100}},
+            {"id": "n_trend", "type": "output", "name": "daily_trend", "x": 1180, "y": 220,
+             "cfg": {"order_by": "ts", "limit": 100, "view": "chart",
+                     "chart": {"type": "line", "x": "ts", "y": "revenue", "agg": ""}}},
+        ],
+        "edges": [
+            {"from": "n_orders", "to": "n_ts", "port": "in"},
+            {"from": "n_ts", "to": "n_daily", "port": "in"},
+            {"from": "n_daily", "to": "n_prev", "port": "in"},
+            {"from": "n_prev", "to": "n_delta", "port": "in"},
+            {"from": "n_delta", "to": "n_alert", "port": "in"},
+            {"from": "n_alert", "to": "n_out", "port": "in"},
+            {"from": "n_delta", "to": "n_trend", "port": "in"},
+        ],
+    }
+
+
 def _chart_of(graph: dict | None) -> dict | None:
     """示例输出节点上的图表配置（新版示例把图表挂在 output 节点上）。"""
     for n in (graph or {}).get("nodes") or []:
@@ -450,6 +610,9 @@ def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
          EXAMPLE_CHART),
         (TS_EXAMPLE_NAME, timeseries_graph(str(files["orders"])), TREND_CHART),
         (ASOF_EXAMPLE_NAME, asof_graph(str(files["trades"]), str(files["quotes"])), None),
+        (FUNNEL_EXAMPLE_NAME, funnel_graph(str(files["events"])), None),
+        (RFM_EXAMPLE_NAME, rfm_graph(str(files["orders"])), None),
+        (DOD_EXAMPLE_NAME, dod_graph(str(files["orders"])), None),
     ]
     # 分片目录没生成（DuckDB 未安装）就不写依赖它的示例，免得新用户点开就跑挂
     if parts is not None:
@@ -463,10 +626,14 @@ def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
         # 旧模板（依赖连接），或图表配置与新版不一致（例如示例里图表没挂到输出节点上）
         if _is_old_template(old) or _chart_of(old) != _chart_of(desired[name]):
             stale.add(name)
-    if existing & set(EXAMPLE_NAMES) and not stale:
+    missing = set(LATE_EXAMPLE_NAMES) - existing        # 后加的示例，老库升级时补上
+    if existing & set(EXAMPLE_NAMES) and not stale and not missing:
         return False
+    fresh = not (existing & set(EXAMPLE_NAMES))         # 一条示例都没有：全新安装
     from .workflows import compile_graph
     for name, graph, chart in plans:
+        if not fresh and name in existing and name not in stale:
+            continue  # 不动用户已有的示例，也不复活用户删掉的早期示例
         sources = compile_graph(graph)["sources"]  # 顺带校验模板本身合法
         workflows.save(name, EXAMPLE_WORKSPACE, "", sources, chart=chart, graph=graph)
     return True

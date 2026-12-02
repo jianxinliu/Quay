@@ -2,6 +2,14 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 三条业务向示例（2026-12-02，分支 `main`）：
+  - 数据：新增 `demo/events.csv`（300 用户的 visit/add_cart/order/pay 事件，逐级保留率 1.0/0.62/0.42/0.78，固定种子）；RFM 与波动预警复用 `demo/orders.csv`。
+  - 「渠道漏斗转化」：file → SQL（按 step 去重计数 + 步骤序号）→ window（`first_value(users)` 取访问层、`lag(users)` 取上一层）→ SQL（`pct_of_visit` / `step_rate`）→ output（funnel 图）。窗口节点只支持单一 OVER 子句，所以「全局总访问数」用 `first_value` 实现，不能写成 `max(users) OVER ()`（会被拼成 `OVER (ORDER BY ord)`，变成 running max）。
+  - 「用户分层（RFM）」：file → filter（已付）→ SQL（按 uid 聚合 max 时间/次数/金额）→ SQL（子查询算 `recency_days` 再在外层 CASE 分档，因为同层 SELECT 不能引用刚算出的别名）→ aggregate（按 segment）→ window（`sum(users)` 得总数）→ SQL（占比）→ output（bar 图）。分档阈值按 200 单 / 38 用户的实际分布调到 `freq>=7 且金额>=2500` 为高价值、`freq>=5` 成长、`recency_days>=15` 流失风险，跑出来 4/10/22/2 人。
+  - 「日销售波动预警」：file → SQL（paid 订单转 TIMESTAMP）→ timeseries（按天）→ window（`lag(revenue)`）→ SQL（算 `dod_pct` 并剔除首日）→ filter（`abs(dod_pct) >= 100`）→ output（告警表）+ output（趋势折线）。阈值一开始取 40%，28 天里触发 14 天，等于没筛选；改 100% 后剩 6 天，符合「翻倍或腰斩」的语义。
+  - 安装策略：新增 `LATE_EXAMPLE_NAMES`，老库升级时只补这三条；用户手动删掉的早期示例不会被复活（此前只要缺示例就全量重写）。
+  - 测试：`tests/test_analysis.py::test_seeded_business_examples_run`（漏斗顺序与单调、RFM 四档且占比合计约 100、告警都满足 |环比|≥100）；全量 1399 passed。
+
 - [x] 画布节点卡片 + 图表能力增强（2026-12-02，分支 `main`）：
   - **节点卡片**：`workflows.css` 的 `.wf-fnode` 高度 40→68，`workflows.js` 的 `NODE_H` 同步；新增 `nodeAbout(type)` 给出每类节点的一句话用途，卡片结构变成「类型徽章+名字 / 用途 / 配置摘要（最多两行，`-webkit-line-clamp:2`）」。用途文案控制在 12 个汉字内，180px 宽才能整行显示。
   - **图表**（`workflows-chart.js`）：新增 `_decorate(opt, cfg)` 统一给所有图表加 toolbox（saveAsImage + restore）、类目轴 dataZoom（inside + slider）、可选 `showLabel`；`chartOptionFor` 的 7 个 return 点都走它。面板加「数值标签」勾选框。
