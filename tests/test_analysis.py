@@ -1141,6 +1141,19 @@ class TestGraph:
         finally:
             svc.close()
 
+    def test_seed_examples_fills_in_for_existing_install(self, tmp_path):
+        """升级场景：库里已有用户流程但一条示例都没有，重启时应补装示例。"""
+        from dbmcp.examples import EXAMPLE_NAMES, seed_examples
+        from dbmcp.workflows import WorkflowStore
+        store = WorkflowStore(tmp_path / "wf.sqlite3")
+        store.save("我自己的流程", "ws1", "", [], graph={"nodes": [], "edges": []})
+        assert seed_examples(store, tmp_path) is True
+        names = {w.name for w in store.list()}
+        assert set(EXAMPLE_NAMES) <= names and "我自己的流程" in names
+        # 已经有示例时不再重复安装
+        assert seed_examples(store, tmp_path) is False
+        store.close()
+
     def test_seed_examples(self, tmp_path):
         """首次启动播种内置示例；已有 workflow 或已播种过则不动。"""
         from dbmcp.examples import EXAMPLE_NAME, seed_examples

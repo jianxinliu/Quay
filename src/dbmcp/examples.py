@@ -418,15 +418,18 @@ def profile_graph(parts_path: str) -> dict:
 def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
     """首次启动播种：示例库 / CSV / 分片 / 示例工作区缺了就生成；workflow 表为空时写入示例流程。
 
-    返回是否播种了示例流程。以「表为空」为条件而非按名判断：用户删除示例后重启
-    不会复活（除非删光了所有 workflow）。数据文件独立于流程始终补齐。
+    返回是否安装了示例流程（库里已有任意一条示例时跳过）。数据文件与工作区
+    独立于流程始终补齐：已装实例升级后即便不补流程，文件也已经就位。
     """
     seed_demo_db(data_dir)
     files = seed_demo_files(data_dir)
     parts = seed_demo_parts(data_dir)
     seed_demo_workspace(analysis, data_dir)
 
-    if workflows.list():
+    # 一条示例都没有才装：全新安装、以及从旧版本升级（库里已有用户流程）都能补上；
+    # 用户删掉个别示例不会被复活，删光示例则下次启动重装——示例本身就是可删的引导材料
+    existing = {w.name for w in workflows.list()}
+    if existing & set(EXAMPLE_NAMES):
         return False
     from .workflows import compile_graph
 
