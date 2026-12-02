@@ -1142,7 +1142,7 @@ class TestGraph:
             svc.close()
 
     def test_seed_examples_upgrades_old_templates(self, tmp_path):
-        """旧版示例（取数节点引用 demo/shop 连接）应被新模板覆盖，缺的示例补齐。"""
+        """旧版示例（含取数节点、依赖连接）应被新模板覆盖，缺的示例补齐。"""
         from dbmcp.examples import EXAMPLE_NAMES, EXAMPLE_NAME, seed_examples
         from dbmcp.workflows import WorkflowStore
         store = WorkflowStore(tmp_path / "wf.sqlite3")
