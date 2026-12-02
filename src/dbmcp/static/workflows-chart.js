@@ -58,6 +58,36 @@
     });
     return { cats: cats, counts: counts };
   }
+  // 所有图表共用的增强：右上角「保存为图片 / 还原」、长类目轴可缩放、可选数值标签
+  function _decorate(opt, cfg) {
+    opt.toolbox = {
+      show: true, right: 8, top: 2, itemSize: 13,
+      iconStyle: { borderColor: "#8a8f96" },
+      feature: {
+        saveAsImage: { title: "保存为图片", backgroundColor: "#1e1f22", pixelRatio: 2,
+                       name: (cfg && cfg.title) || "chart" },
+        restore: { title: "还原缩放" }
+      }
+    };
+    if (opt.grid && opt.grid.top < 44) opt.grid.top = 44;      // 给工具箱和图例留位
+    if (opt.xAxis && !Array.isArray(opt.xAxis) && opt.xAxis.type === "category") {
+      opt.dataZoom = [
+        { type: "inside", xAxisIndex: 0 },
+        { type: "slider", xAxisIndex: 0, height: 12, bottom: 2,
+          borderColor: "#393b40", fillerColor: "rgba(91,141,214,.18)",
+          textStyle: { color: "#8a8f96" }, handleSize: "80%" }
+      ];
+      if (opt.grid && (opt.grid.bottom === undefined || opt.grid.bottom < 26)) opt.grid.bottom = 26;
+    }
+    if (cfg && cfg.showLabel) {
+      (opt.series || []).forEach(function (s) {
+        if (!s) return;
+        s.label = Object.assign({ show: true, color: "#bcbec4", fontSize: 10 }, s.label || {});
+      });
+    }
+    return opt;
+  }
+
   function chartOptionFor(result, cfg) {
     var axis = { axisLabel: { color: "#9aa0a8" }, axisLine: { lineStyle: { color: "#45484e" } },
                  splitLine: { lineStyle: { color: "#2e3033" } } };
@@ -83,7 +113,7 @@
         if (t === "multi_line") return Object.assign({ type: "line", smooth: true }, base);
         return Object.assign({ type: "line", smooth: true, areaStyle: {}, stack: "total" }, base);
       });
-      return opt;
+      return _decorate(opt, cfg);
     }
 
     // ---- heatmap（相关系数矩阵最合适）----
@@ -120,7 +150,7 @@
         label: { show: true, color: "#111", fontSize: 11,
                  formatter: function (p) { return p.data[2]; } }
       }];
-      return opt;
+      return _decorate(opt, cfg);
     }
 
     // ---- histogram（单数值列的分布）----
@@ -132,7 +162,7 @@
       opt.xAxis = Object.assign({ type: "category", data: h.cats, name: cfg.y }, axis);
       opt.yAxis = Object.assign({ type: "value", name: "count" }, axis);
       opt.series = [{ type: "bar", data: h.counts, barMaxWidth: 42 }];
-      return opt;
+      return _decorate(opt, cfg);
     }
 
     // ---- funnel（漏斗）----
@@ -141,7 +171,7 @@
       opt.series = [{ type: "funnel", left: "10%", top: 30, bottom: 10, width: "80%",
                       label: { color: "#bcbec4" },
                       data: data0.map(function (d) { return { name: String(d[0]), value: d[1] }; }) }];
-      return opt;
+      return _decorate(opt, cfg);
     }
 
     // ---- boxplot：期待 percentile 节点输出（含 p25/p50/p75，可选 p05/p95）----
@@ -162,7 +192,7 @@
       opt.xAxis = Object.assign({ type: "category", data: rows.map(function (r) { return r.cat; }) }, axis);
       opt.yAxis = Object.assign({ type: "value" }, axis);
       opt.series = [{ type: "boxplot", data: rows.map(function (r) { return r.box; }) }];
-      return opt;
+      return _decorate(opt, cfg);
     }
 
     // ---- 老的 bar/line/pie/scatter/area ----
@@ -188,7 +218,7 @@
       else { s.type = "bar"; }
       opt.series = [s];
     }
-    return opt;
+    return _decorate(opt, cfg);
   }
   function _emptyOpt(baseOpt, msg) {
     baseOpt.series = [];

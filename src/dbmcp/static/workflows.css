@@ -112,7 +112,7 @@
 .wf-edge-x:hover { color: #fff; background: var(--dg-red); border-color: var(--dg-red); opacity: 1; }
 
 .wf-fnode {
-  position: absolute; width: 180px; height: 40px; box-sizing: border-box; z-index: 2;
+  position: absolute; width: 180px; height: 68px; box-sizing: border-box; z-index: 2;
   background: var(--dg-panel); border: 1px solid var(--dg-border); border-radius: 6px;
   cursor: grab; user-select: none; font-size: 12px;
 }
@@ -136,9 +136,15 @@
 .wf-fnode.running .st { color: var(--dg-amber); animation: wf-spin 1s linear infinite; }
 .wf-fnode .x { flex: none; cursor: pointer; color: var(--dg-faint); padding: 0 2px; }
 .wf-fnode .x:hover { color: var(--dg-red); }
-.wf-fnode .bd {
-  padding: 1px 7px; color: var(--dg-muted); font-size: 11px; font-family: var(--dg-mono);
+.wf-fnode .ft {
+  padding: 0 7px; color: var(--dg-faint); font-size: 10.5px; line-height: 14px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wf-fnode .bd {
+  padding: 0 7px 4px; color: var(--dg-muted); font-size: 10.5px; line-height: 14px;
+  font-family: var(--dg-mono); overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  word-break: break-all;
 }
 .wf-fnode .port {
   position: absolute; width: 10px; height: 10px; border-radius: 50%; z-index: 4;
@@ -713,3 +719,7 @@
 .wf-st.st-running::before { background: var(--dg-amber); animation: wf-pulse 1s ease-in-out infinite; }
 .wf-st.st-none { font-weight: 400; color: var(--dg-faint); }
 @keyframes wf-pulse { 50% { opacity: .35; } }
+
+/* 面板里的勾选项（图表「显示数值」等） */
+.wf-chk { display: inline-flex; align-items: center; gap: 6px; color: var(--dg-muted); font-size: 12px; cursor: pointer; }
+.wf-chk input { accent-color: var(--dg-accent); }

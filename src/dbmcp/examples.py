@@ -44,7 +44,7 @@ EXAMPLE_CSV = "channel,cost_total\n" + "".join(
     f"{ch},{cost}\n" for ch, cost in zip(CHANNELS, (3200, 2600, 900, 700, 400)))
 
 EXAMPLE_CHART = {"view": "chart", "type": "bar", "x": "channel", "y": "revenue", "agg": ""}
-TREND_CHART = {"view": "chart", "type": "line", "x": "ts", "y": "cum_revenue", "agg": ""}
+TREND_CHART = {"view": "chart", "type": "line", "x": "ts", "y": "revenue", "agg": "sum"}
 
 _DEMO_SEED = 20260716
 _DEMO_CUSTOMERS = 40
@@ -337,7 +337,8 @@ def timeseries_graph(orders_path: str) -> dict:
              "cfg": {"partition": "channel", "order_by": "ts",
                      "exprs": "sum(revenue) AS cum_revenue"}},
             {"id": "n_out", "type": "output", "name": "trend", "x": 950, "y": 40,
-             "cfg": {"order_by": "ts, channel", "limit": 500}},
+             "cfg": {"order_by": "ts, channel", "limit": 500, "view": "chart",
+                     "chart": {"type": "line", "x": "ts", "y": "revenue", "agg": "sum"}}},
         ],
         "edges": [
             {"from": "n_src", "to": "n_ts", "port": "in"},
@@ -415,6 +416,15 @@ def profile_graph(parts_path: str) -> dict:
     }
 
 
+def _chart_of(graph: dict | None) -> dict | None:
+    """示例输出节点上的图表配置（新版示例把图表挂在 output 节点上）。"""
+    for n in (graph or {}).get("nodes") or []:
+        chart = (n.get("cfg") or {}).get("chart")
+        if chart:
+            return chart
+    return None
+
+
 def _is_old_template(graph: dict | None) -> bool:
     """旧版示例的特征：有「取数」节点（依赖数据库连接）。新版一律用文件节点读预装 CSV。"""
     return any(n.get("type") == "source" for n in (graph or {}).get("nodes") or [])
@@ -434,12 +444,6 @@ def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
     # 何时安装/覆盖：库里一条示例都没有（全新安装或升级），或示例还是旧模板
     # （取数节点依赖某个连接，换台机器就报「项目不存在」）。已是新版的示例不覆盖，
     # 用户删掉的个别示例也不会复活——示例是可删的引导材料。
-    existing = {w.name for w in workflows.list()}
-    stale = {n for n in existing & set(EXAMPLE_NAMES) if _is_old_template(workflows.get(n).graph)}
-    if existing & set(EXAMPLE_NAMES) and not stale:
-        return False
-    from .workflows import compile_graph
-
     plans: list[tuple[str, dict, dict | None]] = [
         (EXAMPLE_NAME,
          example_graph(str(files["orders"]), str(files["customers"]), str(files["cost"])),
@@ -450,6 +454,18 @@ def seed_examples(workflows, data_dir: str | Path, analysis=None) -> bool:
     # 分片目录没生成（DuckDB 未安装）就不写依赖它的示例，免得新用户点开就跑挂
     if parts is not None:
         plans.append((PROFILE_EXAMPLE_NAME, profile_graph(str(parts)), None))
+
+    existing = {w.name for w in workflows.list()}
+    desired = {name: graph for name, graph, _ in plans}
+    stale = set()
+    for name in existing & set(desired):
+        old = workflows.get(name).graph
+        # 旧模板（依赖连接），或图表配置与新版不一致（例如示例里图表没挂到输出节点上）
+        if _is_old_template(old) or _chart_of(old) != _chart_of(desired[name]):
+            stale.add(name)
+    if existing & set(EXAMPLE_NAMES) and not stale:
+        return False
+    from .workflows import compile_graph
     for name, graph, chart in plans:
         sources = compile_graph(graph)["sources"]  # 顺带校验模板本身合法
         workflows.save(name, EXAMPLE_WORKSPACE, "", sources, chart=chart, graph=graph)

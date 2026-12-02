@@ -2,6 +2,13 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 画布节点卡片 + 图表能力增强（2026-12-02，分支 `main`）：
+  - **节点卡片**：`workflows.css` 的 `.wf-fnode` 高度 40→68，`workflows.js` 的 `NODE_H` 同步；新增 `nodeAbout(type)` 给出每类节点的一句话用途，卡片结构变成「类型徽章+名字 / 用途 / 配置摘要（最多两行，`-webkit-line-clamp:2`）」。用途文案控制在 12 个汉字内，180px 宽才能整行显示。
+  - **图表**（`workflows-chart.js`）：新增 `_decorate(opt, cfg)` 统一给所有图表加 toolbox（saveAsImage + restore）、类目轴 dataZoom（inside + slider）、可选 `showLabel`；`chartOptionFor` 的 7 个 return 点都走它。面板加「数值标签」勾选框。
+  - **踩坑**：批量把 `return opt` 替换成 `return _decorate(opt, cfg)` 时，把 `_decorate` 自己结尾的 `return opt` 也替换了 → 无限递归，图表空白且 devtools 里没有明显报错（Vue 吞了 watch 里的异常）。现象是 `.wf-chart-el` 有尺寸但内部无 canvas。教训：函数内批量替换后，确认新函数自身没有被替换。
+  - **示例图表配置**：原来把 chart 存在工作流级 `chart` 列，而画布只读 output 节点的 `cfg.chart` → 示例点开永远是表格。现在两处都写；趋势图改成 `line + agg=sum`（按天汇总），不再把多个渠道的累计值混在一条线上。
+  - **示例升级判定**：`_chart_of(graph)` 比较新旧图表的完整配置，配置不一致也会重装示例（示例是模板，跟随程序升级）。
+
 - [x] 内置示例流程与示例工作区（2026-12-02，分支 `main`）：
   - **问题**：新增的 6 类节点只有按钮，用户不知道从哪下手；示例流程原先只有一条 ROI，且取数节点引用连接 `demo/shop`——已装好的实例配置里没有这个项目，点开就报「项目不存在」。
   - **做法**（`examples.py`）：数据源从「连接取数」改成**文件节点读预装 CSV/Parquet**（`data/demo/{orders,customers,quotes,trades,channel_cost}.csv` + `parts/*.parquet`），任何环境零配置可跑。四条示例覆盖 18 类节点：ROI（取数/过滤/JOIN/聚合/SQL）、时序+窗口（SQL 里 `CAST(created_at AS TIMESTAMP)` 转类型，因为 timeseries 的 `time_col` 只接受列名）、ASOF（`on` 用 `a.`/`b.` 别名，末条件范围比较）、画像（file 目录 → quality/aggregate+unpivot/sample 三路输出）。

@@ -13,7 +13,7 @@
   "use strict";
   var API = "/admin/workflows";
   var JOIN_MAX_PORTS = 8;
-  var NODE_W = 180, NODE_H = 40;
+  var NODE_W = 180, NODE_H = 68;
 
   function apiGet(url) {
     return fetch(url, { headers: { Accept: "application/json" } })
@@ -122,6 +122,27 @@
                  timeseries: "时序", asof_join: "ASOF", unpivot: "逆透视",
                  quality: "质量", sample: "采样" }[t] || t;
       },
+      nodeAbout: function (t) {
+        // 卡片宽 180px、10.5px 字号，文案控制在 12 个汉字以内才能整行显示
+        return { source: "从连接取表或查询结果",
+                 file: "读本地数据文件/目录",
+                 filter: "按条件筛掉不需要的行",
+                 join: "把两路输入按条件合并",
+                 aggregate: "分组做计数/求和/平均",
+                 sql: "写 SQL，引用上游节点",
+                 output: "排序限行，出表或出图",
+                 describe: "看数值列分布摘要",
+                 distinct: "按列去重",
+                 percentile: "算分位数（中位/P90）",
+                 correlate: "算列间相关系数",
+                 pivot: "行转列：取值摊成列",
+                 window: "排名、累计、分组内序",
+                 timeseries: "按时间粒度分桶聚合",
+                 asof_join: "时点关联取最近一条",
+                 unpivot: "列转行：宽表摊成长表",
+                 quality: "逐列体检：空值/去重",
+                 sample: "随机抽样看数据长相" }[t] || "";
+      },
       nodeDesc: function (n) {
         var c = n.cfg || {};
         if (n.type === "source") return c.conn ? c.conn + (c.sql ? " · " + c.sql : "") : "（选连接）";
@@ -189,7 +210,7 @@
         var count = (this.graph.nodes || []).length;
         this.graph.nodes = (this.graph.nodes || []).concat([{
           id: id, type: type, name: prefix + i,
-          x: 30 + (count % 5) * 190, y: 30 + Math.floor(count / 5) * 90, cfg: cfg
+          x: 30 + (count % 5) * 190, y: 30 + Math.floor(count / 5) * 110, cfg: cfg
         }]);
         this.sel = id;
         this.persist();
@@ -349,13 +370,14 @@
       +     '<div v-for="n in graph.nodes" :key="n.id" class="wf-fnode"'
       +       ' :class="[n.type, {sel: sel===n.id}, nodeStatus && nodeStatus[n.id] || \'\']"'
       +       ' :style="{left: n.x + \'px\', top: n.y + \'px\'}"'
-      +       ' :title="\'双击打开编辑面板\'"'
+      +       ' :title="nodeAbout(n.type) + \'（双击打开编辑面板）\'"'
       +       ' @mousedown="nodeDown($event, n)"'
       +       ' @dblclick="openNode(n)">'
       +       '<div class="hd"><span class="ty">{{ typeLabel(n.type) }}</span>'
       +         '<span class="nm">{{ n.name }}</span>'
       +         '<span class="st">{{ nodeStatus && nodeStatus[n.id]===\'ok\' ? \'✓\' : nodeStatus && nodeStatus[n.id]===\'err\' ? \'✗\' : nodeStatus && nodeStatus[n.id]===\'running\' ? \'⟳\' : \'\' }}</span>'
       +         '<span v-if="!readonly" class="x" @mousedown.stop @click.stop="delNode(n.id)">✕</span></div>'
+      +       '<div class="ft">{{ nodeAbout(n.type) }}</div>'
       +       '<div class="bd">{{ nodeDesc(n) }}</div>'
       +       '<span v-if="!readonly" v-for="p in nodeInPorts(n)" :key="p" class="port pin"'
       +         ' :style="{top: (portY(n, p) - n.y - 5) + \'px\'}"'
@@ -1136,6 +1158,8 @@
       +           '<div class="row" v-if="!/^(heatmap|boxplot|histogram|multi_|stacked|grouped)$/.test(node.cfg.chart.type||\'\')"><label>聚合</label>'
       +             '<dg-select class="wf-chart-cfg-in" :model-value="node.cfg.chart.agg"'
       +               ' :options="chartAggOptions" @update:model-value="v => { node.cfg.chart.agg = v; persist() }"/></div>'
+      +           '<div class="row" v-if="!/^(heatmap|boxplot)$/.test(node.cfg.chart.type||\'\')"><label>数值标签</label>'
+      +             '<label class="wf-chk"><input type="checkbox" v-model="node.cfg.chart.showLabel" @change="persist"> 在图形上显示数值</label></div>'
       +         '</template>'
       +       '</template>'
       +     '</div>'
