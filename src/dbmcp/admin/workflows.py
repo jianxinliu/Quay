@@ -65,6 +65,25 @@ def mount(ctx: AdminContext) -> None:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
         return JSONResponse({"ok": True, "workflow": wf})
 
+    @mcp.custom_route("/admin/workflows/upload", methods=["POST"])
+    @guard
+    async def _wf_upload(req: Request) -> JSONResponse:
+        # 原始 body + X-Filename 头：不依赖 multipart 解析，前端 fetch(file) 直接传字节
+        import urllib.parse as _urlparse
+        raw = await req.body()
+        filename = _urlparse.unquote(req.headers.get("x-filename") or "")
+        try:
+            info = await anyio.to_thread.run_sync(
+                service.workflow_upload_source, filename, raw)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        return JSONResponse({"ok": True, **info})
+
+    @mcp.custom_route("/admin/workflows/uploads", methods=["GET"])
+    @guard
+    async def _wf_uploads(req: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "files": service.workflow_list_sources()})
+
     @mcp.custom_route("/admin/workflows/delete", methods=["POST"])
     @guard
     async def _wf_delete(req: Request) -> JSONResponse:

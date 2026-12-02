@@ -752,3 +752,11 @@
 
 /* 运行结果面板里的图表 */
 .wf-run-panel-chart { height: 260px; flex: 0 0 260px; margin: 8px 10px; border: 1px solid var(--dg-border); border-radius: 6px; overflow: hidden; }
+
+/* 文件节点：路径输入 + 上传按钮同一行 */
+.wf-path-cell { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.wf-path-cell input { flex: 1; min-width: 0; }
+.wf-file-hidden { display: none; }
+
+/* 卡片摘要里的待补提示（缺输入/必填项未填，悬停看具体） */
+.wf-fnode .warn { color: var(--dg-amber); cursor: help; }

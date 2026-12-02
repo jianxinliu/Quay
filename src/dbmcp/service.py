@@ -197,6 +197,12 @@ def _plan_prefix_for(plan: dict, target_name: str) -> dict:
     截到 target 在 steps 中出现的位置为止（含），sources 全带上（不多也不害事）。
     """
     sources = list(plan.get("sources") or [])
+    own = [s for s in sources if s.get("dataset") == target_name]
+    if own:
+        # 目标是取数/文件节点：它本身就是数据源，steps 里不会有同名项。
+        # 不提前返回的话下面的循环会一路走到底，把下游全建一遍——
+        # 下游依赖的列在刚换过数据的文件里可能已不存在，预览就会报错。
+        return {"sources": own, "steps": []}
     steps: list[dict] = []
     for st in plan.get("steps") or []:
         steps.append(st)
@@ -1939,6 +1945,72 @@ class DbmService:
                      for i, s in enumerate(split_statements(wf.script), 1)]
             out = self._run_plan(wf.workspace, wf.sources, stmts, caller)
         return {"workflow": name, **out}
+
+    # ---------- 流程画布：本地上传数据文件 ----------
+    # 后缀白名单和 import_file 保持一致；上限只约束上传通道（本地已有文件不受限）
+    _UPLOAD_EXTS = (".csv", ".tsv", ".parquet", ".json", ".jsonl", ".ndjson")
+    _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+    def _workflow_uploads_dir(self):
+        from pathlib import Path
+
+        from .workflows import WorkflowError
+        if not self.data_dir:
+            raise WorkflowError("服务未配置文件目录（data_dir），无法接收上传")
+        root = Path(self.data_dir) / "uploads"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def workflow_upload_source(self, filename: str, content: bytes) -> dict:
+        """把画布上传的数据文件落到 data/uploads，返回可直接填进「文件」节点的绝对路径。
+
+        同名同内容视为同一份数据，直接复用已有文件——反复上传同一份不会堆出副本。
+        """
+        import hashlib
+        from pathlib import Path
+
+        from .workflows import WorkflowError
+        name = Path(filename or "").name
+        ext = Path(name).suffix.lower()
+        if not name or ext not in self._UPLOAD_EXTS:
+            raise WorkflowError(
+                f"只接受 {'/'.join(self._UPLOAD_EXTS)} 数据文件，收到 {name or '(空文件名)'}")
+        if not content:
+            raise WorkflowError("文件内容为空")
+        limit_mb = self._MAX_UPLOAD_BYTES // (1024 * 1024)
+        if len(content) > self._MAX_UPLOAD_BYTES:
+            raise WorkflowError(f"文件超过 {limit_mb} MB 上限")
+        root = self._workflow_uploads_dir()
+        digest = hashlib.sha256(content).hexdigest()
+        target = root / name
+        reused = False
+        if target.exists():
+            if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+                reused = True
+            else:
+                # 同名不同内容：保留两份，用内容指纹区分，免得覆盖别人正在用的文件
+                target = root / f"{Path(name).stem}-{digest[:8]}{ext}"
+                reused = target.exists()
+        if not reused:
+            target.write_bytes(content)
+        return {"name": target.name, "path": str(target),
+                "size": target.stat().st_size, "reused": reused}
+
+    def workflow_list_sources(self) -> list[dict]:
+        """已上传的数据文件清单（「文件」节点可以直接选，不用每次重传）。"""
+        from pathlib import Path
+        if not self.data_dir:
+            return []
+        root = Path(self.data_dir) / "uploads"
+        if not root.is_dir():
+            return []
+        out = []
+        for p in sorted(root.iterdir()):
+            if p.is_file() and p.suffix.lower() in self._UPLOAD_EXTS:
+                st = p.stat()
+                out.append({"name": p.name, "path": str(p),
+                            "size": st.st_size, "mtime": int(st.st_mtime)})
+        return out
 
     def workflow_run_graph(self, workspace: str, graph: dict, caller: CallerInfo) -> dict:
         """直接运行画布上的 DAG（未保存也能跑）。编译失败作为第一步错误返回。"""

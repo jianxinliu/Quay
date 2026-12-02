@@ -2,6 +2,15 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 画布取数体验：文件上传 + 复用、换流程清理、卡片待补提示（2026-12-02，分支 `main`）：
+  - **文件节点上传**：`service.workflow_upload_source(filename, content)` 把上传内容落到 `<data_dir>/uploads/`，按 `sha256` 判定——同名同内容直接复用（`reused=true`），同名不同内容存成 `stem-<digest[:8]>.ext` 两份并存；`workflow_list_sources()` 列出可选项。后缀白名单与前端的 `accept` 一致（csv/tsv/parquet/json/jsonl/ndjson），单份上限 50 MB。
+  - **上传通道不依赖 multipart**：`POST /admin/workflows/upload` 用 `await req.body()` 取原始字节、文件名放 `X-Filename`（URL 编码）头；前端 `fetch(url, {body: File})` 直接传，服务端零额外依赖。
+  - **换路径必须强制刷新 schema**：`workflow_preview_columns` 的懒建分支看到同名数据集已存在就直接 DESCRIBE，换文件后会读到上一个文件的列。前端把 `onFilePathChange` / `onPickUploaded` / 上传成功回调都改成 `loadUpstream(true)`。
+  - **`_plan_prefix_for` 对取数节点要短路**：目标是 file/source 节点时它不在 `steps` 里，原实现会一路遍历到底，把**下游全部重建**——换数据后下游引用的旧列已不存在，预览连带报错（实测 `Binder Error: Referenced column "channel" not found`）。改为「target 命中某个 source 的 dataset 时只返回该 source、steps 为空」，并加回归测试 `test_preview_file_node_skips_downstream`。
+  - **换流程清理**：`loadOne()` 之前只清 `current`，抽屉的 `drawerNodeId` 与上一次的 `runSteps/runOut/runOutputTable/nodeStatus` 都留着，表现为「换流程后还显示旧预览」。现在 `loadOne` 开头统一重置，抽屉模板加 `&& current` 守卫。
+  - **卡片待补提示**：`nodeWarn(n)` 汇总「必填项未填」与「缺输入连线」，卡片摘要末尾显示 ⚠（`title` 给具体原因，如「待填 exprs；缺 1 路输入」）。同时摘要补了信息量：时序显示指标个数、窗口显示表达式条数、逆透视/质量画像显示列数。
+  - 验证：浏览器实测上传 `city.csv`（19 B）→ 路径自动填入 → 列变为 `uid/city`、已上传下拉出现 `city.csv · 19 B`；切到另一条流程抽屉消失；新建孤立窗口节点显示 `全局 ⚠`，`title="待填 exprs；缺 1 路输入"`。全量 1408 passed。
+
 - [x] 流程画布六项交互改造（2026-12-02，分支 `main`，`static/workflows.js` + `workflows.css`）：
   - **组件分组**：模块级 `PALETTE_GROUPS`（数据 2 / 整理 3 / 合并 2 / 汇总 4 / 分析 5 / 出口 2），顶栏按组渲染组标签 + 按钮；`paletteLabel` 给短名（19 个按钮才排得下）。
   - **悬停说明**：`nodeTip(t)` = `NODE_ABOUT[t]` + `TIP_HINT[t]` + `前置：TIP_COND[t]`，挂在 `:data-tip`，CSS `::after { content: attr(data-tip); white-space: pre-line }`。

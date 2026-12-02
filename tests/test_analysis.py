@@ -788,6 +788,27 @@ class TestGraph:
         # 输出是质量画像的每列一行，按列名排序
         assert [r[0] for r in out["output"]["rows"]] == ["age_sum", "name", "running_age"]
 
+    def test_preview_file_node_skips_downstream(self, service, tmp_path):
+        """预览「文件」节点只重建它自己。
+
+        下游可能引用刚被替换掉的数据里的列；若把下游一起重建，预览会连带失败，
+        用户换个文件就再看不到自己的列。
+        """
+        from dbmcp.workflows import WorkflowStore
+
+        csv = tmp_path / "d.csv"
+        csv.write_text("uid,step\n1,visit\n", encoding="utf-8")
+        service.workflows = WorkflowStore(tmp_path / "wf_prev.sqlite3")
+        g = {"nodes": [
+                _node("f", "file", "raw", path=str(csv)),
+                _node("x", "filter", "filt", where="channel = 'x'"),   # 该列不存在
+                _node("o", "output", "out", order_by="uid", limit=10)],
+             "edges": [{"from": "f", "to": "x", "port": "in"},
+                       {"from": "x", "to": "o", "port": "in"}]}
+        res = service.workflow_preview_columns("ws_prev", g, "f", CALLER, refresh=True)
+        assert not res.get("error"), res
+        assert [c["name"] for c in res["columns"]] == ["uid", "step"]
+
     def test_file_node_directory_end_to_end(self, service, tmp_path):
         """画布的「文件」节点接受目录/通配：多文件落成跟着分片走的视图。
 

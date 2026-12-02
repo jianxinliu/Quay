@@ -15,6 +15,11 @@
   var JOIN_MAX_PORTS = 8;
   var NODE_W = 180, NODE_H = 68;
 
+// 逗号/换行分隔的列清单 -> 个数（卡片摘要用）
+function colsN(raw) {
+  return String(raw || "").split(/[,\s]+/).filter(Boolean).length;
+}
+
   function apiGet(url) {
     return fetch(url, { headers: { Accept: "application/json" } })
       .then(function (r) { return r.json().catch(function () { return { ok: false, error: r.statusText }; }); });
@@ -211,6 +216,25 @@
                  quality: "质量", sample: "采样" }[t] || t;
       },
       nodeAbout: function (t) { return NODE_ABOUT[t] || ""; },
+      // 卡片右上角的 ⚠：缺输入连线、或该节点必填项还没填（悬停看具体）
+      nodeWarn: function (n) {
+        var c = n.cfg || {};
+        var need = { filter: "where", join: "on", asof_join: "on", aggregate: "aggs",
+                     sql: "sql", window: "exprs", unpivot: "cols", quality: "cols" }[n.type];
+        var lack = [];
+        if (need && !String(c[need] || "").trim()) lack.push("待填 " + need);
+        if (n.type === "timeseries") {
+          if (!String(c.time_col || "").trim()) lack.push("待填 time_col");
+          if (!String(c.aggs || "").trim()) lack.push("待填 aggs");
+        }
+        var ports = nodeInPorts(n);
+        var wired = 0;
+        (this.graph && this.graph.edges || []).forEach(function (e) {
+          if (e.to === n.id) wired++;
+        });
+        if (ports.length > wired) lack.push("缺 " + (ports.length - wired) + " 路输入");
+        return lack.join("；");
+      },
       nodeDesc: function (n) {
         var c = n.cfg || {};
         if (n.type === "source") return c.conn ? c.conn + (c.sql ? " · " + c.sql : "") : "（选连接）";
@@ -235,14 +259,16 @@
         if (n.type === "window")
           return (c.partition ? "PARTITION " + c.partition : "全局")
                + (c.order_by ? " · ORDER " + c.order_by : "")
-               + (c.qualify ? " · QUALIFY " + c.qualify : "");
+               + (c.qualify ? " · QUALIFY " + c.qualify : "")
+               + (c.exprs ? " · " + c.exprs.split("\n").filter(function (x) { return x.trim(); }).length + " 式" : "");
         if (n.type === "timeseries")
           return (c.time_col || "?") + " · " + (c.grain || "day")
-               + (c.group ? " · BY " + c.group : "");
+               + (c.group ? " · BY " + c.group : "")
+               + (c.aggs ? " · " + c.aggs.split(",").length + " 个指标" : "");
         if (n.type === "asof_join")
           return (c.kind || "INNER") + " · ASOF" + (c.on ? " ON " + c.on : "（填 ON）");
-        if (n.type === "unpivot") return c.cols ? "逆透视 " + c.cols : "逆透视（选列）";
-        if (n.type === "quality") return c.cols ? "质量画像 " + c.cols : "质量画像（选列）";
+        if (n.type === "unpivot") return c.cols ? "逆透视 " + colsN(c.cols) + " 列" : "逆透视（选列）";
+        if (n.type === "quality") return c.cols ? "质量画像 " + colsN(c.cols) + " 列" : "质量画像（选列）";
         if (n.type === "sample")
           return "采样 " + (c.value === undefined || c.value === "" ? "?" : c.value)
                + (c.mode === "percent" ? "%" : " 行");
@@ -461,7 +487,8 @@
       +         '<span class="st">{{ nodeStatus && nodeStatus[n.id]===\'ok\' ? \'✓\' : nodeStatus && nodeStatus[n.id]===\'err\' ? \'✗\' : nodeStatus && nodeStatus[n.id]===\'running\' ? \'⟳\' : \'\' }}</span>'
       +         '<span v-if="!readonly" class="x" @mousedown.stop @click.stop="delNode(n.id)">✕</span></div>'
       +       '<div class="ft">{{ nodeAbout(n.type) }}</div>'
-      +       '<div class="bd">{{ nodeDesc(n) }}</div>'
+      +       '<div class="bd">{{ nodeDesc(n) }}'
+      +         '<span v-if="nodeWarn(n)" class="warn" :title="nodeWarn(n)"> ⚠</span></div>'
       +       '<span v-if="!readonly" v-for="p in nodeInPorts(n)" :key="p" class="port pin"'
       +         ' :style="{top: (portY(n, p) - n.y - 5) + \'px\'}"'
       +         ' :title="portTitle(n, p)"'
@@ -536,6 +563,9 @@
         realConnOptions: [],
         realConnMeta: {},           // conn value -> {engine, database, environment}
         upstream: { loading: false, error: "", columns: [] },
+        uploads: [],                // 已上传的数据文件（file 节点可直接选）
+        uploading: false,
+        upErr: "",
         preview: { loading: false, error: "", columns: [], rows: [] },
         // source SQL builder 状态
         sourceMode: "builder",       // builder | sql
@@ -645,6 +675,7 @@
           this.tab = "form";
           this.upstream = { loading: false, error: "", columns: [] };
           this.preview = { loading: false, error: "", columns: [], rows: [] };
+          this.upErr = "";
           this.$nextTick(this.initFromNode);
         }
       }
@@ -675,11 +706,57 @@
       },
       nodeAbout: function (t) { return NODE_ABOUT[t] || ""; },
       nodeCond: function (t) { return TIP_COND[t] || "需要 1 个上游"; },
+      loadUploads: function () {
+        var self = this;
+        apiGet("/admin/workflows/uploads").then(function (d) {
+          if (d && d.ok) self.uploads = d.files || [];
+        });
+      },
+      fmtSize: function (n) {
+        if (!n && n !== 0) return "";
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+        return (n / 1024 / 1024).toFixed(1) + " MB";
+      },
+      // 上传原始字节 + 文件名头（服务端不依赖 multipart），成功后就地填路径
+      onPickFile: function (ev) {
+        var self = this;
+        var f = ev.target && ev.target.files && ev.target.files[0];
+        ev.target.value = "";   // 允许再次选同一个文件
+        if (!f) return;
+        self.uploading = true;
+        self.upErr = "";
+        fetch("/admin/workflows/upload", {
+          method: "POST",
+          headers: { "X-Filename": encodeURIComponent(f.name) },
+          body: f
+        }).then(function (r) { return r.json(); }).then(function (d) {
+          self.uploading = false;
+          if (!d || !d.ok) { self.upErr = (d && d.error) || "上传失败"; return; }
+          self.node.cfg.path = d.path;
+          self.persist();
+          self.loadUploads();
+          // refresh=true：同名视图可能已按旧路径物化过，不强制重建就会显示旧列
+          self.$nextTick(function () { self.loadUpstream(true); });
+        }).catch(function (e) {
+          self.uploading = false;
+          self.upErr = "上传失败：" + ((e && e.message) || e);
+        });
+      },
+      onPickUploaded: function (ev) {
+        var self = this;
+        var path = (ev && ev.target && ev.target.value) || "";
+        if (!path) return;
+        self.node.cfg.path = path;
+        self.persist();
+        self.$nextTick(function () { self.loadUpstream(true); });
+      },
       // 文件路径失焦/回车：先落盘再读列，读列要等父组件的 graph 更新完
       onFilePathChange: function () {
         var self = this;
         this.persist();
-        this.$nextTick(function () { self.loadUpstream(false); });
+        // 手工改路径同样要强制重建，否则读到的还是上一个路径的列
+        this.$nextTick(function () { self.loadUpstream(true); });
       },
       loadUpstream: function (refresh) {
         var self = this;
@@ -722,6 +799,7 @@
       },
       // ---------- source SQL builder ----------
       initFromNode: function () {
+        if (this.node && this.node.type === "file") this.loadUploads();
         var n = this.node;
         if (!n) return;
         if (n.type === "source") {
@@ -1054,8 +1132,22 @@
       // ---- file 节点 ----
       +       '<template v-else-if="node.type===\'file\'">'
       +         '<div class="row"><label>文件路径</label>'
-      +           '<input v-model="node.cfg.path" @change="onFilePathChange" '
-      +             'placeholder="/path/data.csv、/path/parts/ 或 /path/*.parquet"></div>'
+      +           '<div class="wf-path-cell">'
+      +             '<input v-model="node.cfg.path" @change="onFilePathChange" '
+      +               'placeholder="/path/data.csv、/path/parts/ 或 /path/*.parquet">'
+      +             '<button type="button" class="dg-btn sm" @click="$refs.pickFile.click()" '
+      +               'title="上传本地文件到 data/uploads，上传后自动填路径">上传</button>'
+      +           '</div></div>'
+      +         '<input ref="pickFile" type="file" class="wf-file-hidden"'
+      +           ' accept=".csv,.tsv,.parquet,.json,.jsonl,.ndjson" @change="onPickFile">'
+      +         '<div v-if="uploading" class="wf-note">上传中…</div>'
+      +         '<div v-if="upErr" class="wf-err">{{ upErr }}</div>'
+      +         '<div v-if="uploads.length" class="row"><label>已上传</label>'
+      +           '<select class="dg-input" @change="onPickUploaded($event)">'
+      +             '<option value="">选择已上传的文件…</option>'
+      +             '<option v-for="u in uploads" :key="u.path" :value="u.path">'
+      +               '{{ u.name }} · {{ fmtSize(u.size) }}</option>'
+      +           '</select></div>'
       +         '<div class="wf-note">填好后下面自动读列；下游节点就能直接选这里的列</div>'
       +       '</template>'
       // ---- filter 节点 ----
@@ -1611,6 +1703,15 @@
       loadOne: function (name) {
         var self = this;
         self.current = null;
+        // 换流程时把上一条的抽屉和运行结果清掉：抽屉里的节点 id 属于旧图，
+        // 不清会继续展示上一条流程的预览列/预览行。
+        self.drawerNodeId = null;
+        self.selectedNodeId = null;
+        self.nodeStatus = {};
+        self.runSteps = [];
+        self.runErr = "";
+        self.runOut = null;
+        self.runOutputTable = null;
         apiGet(API + "/list").then(function (d) {
           if (!d || !d.ok) { self.err = (d && d.error) || "加载失败"; return; }
           var hit = (d.workflows || []).filter(function (w) { return w.name === name; })[0];
@@ -2143,7 +2244,7 @@
       +       '</div>'
       +     '</div>'
       // ============ 节点抽屉 ============
-      +     '<wf-node-editor v-if="drawerNodeId" '
+      +     '<wf-node-editor v-if="drawerNodeId && current" '
       +       ':graph="current.graph" :workspace="current.workspace" :node-id="drawerNodeId" '
       +       '@update:graph="onGraphUpdate" '
       +       '@close="closeNodeDrawer" '
