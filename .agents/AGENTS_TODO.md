@@ -25,6 +25,10 @@
   - ③ ATTACH 本地评估：PG / MySQL / SQLite 均实测通，结论与风险写进 `ANALYSIS.md` P6。
   - ④ 提交（待用户确认后执行）。
 
+- [x] 2026-12-02：`analysis_attach`（ATTACH 联邦直查）——用户决定**先不做**。
+  - 理由：连接串含密码且失败时会被 DuckDB 写进异常；postgres/mysql_scanner 需联网安装；暂无跨源场景。
+  - 若将来要做，按 `ANALYSIS.md` P6 的形态：显式 `analysis_attach(workspace, project, connection, alias)`、reader 账号、READ_ONLY、别名冲突报错、异常文本自行脱敏。
+
 ## 待办 / 进行中
 
 - （空）
