@@ -312,6 +312,15 @@ class TestSshKeys:
         with pytest.raises(ConnectionAdminError, match="不能为空"):
             mgr.upsert_key("", self._key(tmp_path))
 
+    @pytest.mark.parametrize("name", ["__path__", "__new__", "__x"])
+    def test_reserved_names_rejected(self, empty_config, tmp_path, name):
+        # 和连接表单私钥下拉的特殊选项同名会让引用在保存时被丢掉，入库前就要拦
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        with pytest.raises(ConnectionAdminError, match="系统保留"):
+            mgr.upsert_key(name, self._key(tmp_path))
+        assert load_config(path).ssh_keys == {}
+
     def test_hop_and_identity_reference_key(self, empty_config, fake_keyring, tmp_path):
         cfg, path = empty_config
         mgr = ConnectionManager(cfg, path)

@@ -317,6 +317,9 @@ class ConnectionManager:
         path = (path or "").strip()
         if not name:
             raise ConnectionAdminError("私钥名不能为空")
+        if name.startswith("__"):
+            # 连接表单的私钥下拉用 __path__ / __new__ 当特殊选项，同名会被当成特殊选项而丢掉引用
+            raise ConnectionAdminError(f"私钥名 {name!r} 不能以 __ 开头（系统保留）")
         if not path:
             raise ConnectionAdminError("私钥路径不能为空")
         validate_ssh_key_path(path)

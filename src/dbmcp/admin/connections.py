@@ -355,7 +355,7 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
   var err = document.getElementById('conn-err');
   if (!form) return;
 
-  // SSH 跳板卡片：引用配置时隐藏内联私钥、主机/用户/端口改为「继承」提示；可增删；
+  // SSH 跳板：每跳一行，引用 SSH 配置时主机/用户/端口留空即继承（占位符显示「继承」），可增删；
   // 顶部路径条把整条链（本机 → 各跳 → 数据库）连成一句话，一眼看出流量怎么走。
   var hops = document.getElementById('hops');
   var hopTpl = document.getElementById('hop-tpl');
@@ -414,6 +414,12 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
   }}
   if (nkBar) {{
     document.getElementById('nk-cancel').addEventListener('click', closeNewKey);
+    // 新增条在连接表单里面：回车默认会提交整张连接表单，这里改成保存私钥
+    [nkName, nkPath].forEach(function(inp){{
+      inp.addEventListener('keydown', function(e){{
+        if (e.key === 'Enter') {{ e.preventDefault(); document.getElementById('nk-save').click(); }}
+      }});
+    }});
     document.getElementById('nk-save').addEventListener('click', async function(){{
       var fd = new FormData(); fd.append('name', nkName.value.trim()); fd.append('path', nkPath.value.trim());
       nkErr.textContent = '';
@@ -522,13 +528,15 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
   // 弹层跟着它走，不管表单滚到哪都在视线里，不用再往上翻找结果框。
   // 结果都会自动收起，失败的报错长、停得最久；鼠标停在弹层上时暂停计时，移开后重新计。
   var resultBox = document.getElementById('conn-test-result');
-  var popTimer = null, popKind = '';
+  var popTimer = null, popKind = '', popHover = false;
   var POP_MS = {{ok: 5000, warn: 8000, bad: 10000}};
   function armHide(){{
     clearTimeout(popTimer);
-    if (POP_MS[popKind]) popTimer = setTimeout(hideResult, POP_MS[popKind]);
+    // 测试中鼠标就停在弹层上时，结果回来也先不计时，等移开再算
+    if (POP_MS[popKind] && !popHover) popTimer = setTimeout(hideResult, POP_MS[popKind]);
   }}
-  function hideResult(){{ resultBox.hidden = true; clearTimeout(popTimer); }}
+  // 弹层在鼠标底下被收起时浏览器不一定补发 mouseleave，悬停标记在这里一并清掉
+  function hideResult(){{ resultBox.hidden = true; popHover = false; clearTimeout(popTimer); }}
   function showResult(kind, title, detail){{
     clearTimeout(popTimer);
     var icon = {{ok: '✓', bad: '✕', warn: '!', busy: ''}}[kind];
@@ -543,8 +551,8 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
     if (c) c.addEventListener('click', hideResult);
     popKind = kind; armHide();
   }}
-  resultBox.addEventListener('mouseenter', function(){{ clearTimeout(popTimer); }});
-  resultBox.addEventListener('mouseleave', function(){{ if (!resultBox.hidden) armHide(); }});
+  resultBox.addEventListener('mouseenter', function(){{ popHover = true; clearTimeout(popTimer); }});
+  resultBox.addEventListener('mouseleave', function(){{ popHover = false; if (!resultBox.hidden) armHide(); }});
   document.addEventListener('keydown', function(e){{
     if (e.key === 'Escape' && !resultBox.hidden) {{ hideResult(); e.stopPropagation(); }}
   }}, true);
