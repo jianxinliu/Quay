@@ -114,6 +114,8 @@ class EnginePool:
         # SSH 证书库（名字→证书）的活引用，建隧道时解析每跳的 identity。
         # service 构造时指向 AppConfig.ssh_identities（同一 dict，原地增删即时可见）。
         self.identities: dict[str, SshIdentity] | None = None
+        # 私钥库（名字→路径）的活引用，同上指向 AppConfig.ssh_keys
+        self.ssh_keys: dict[str, str] | None = None
         # 单引擎最大连接数（pool_size + max_overflow）。service 从设置同步，改后 dispose 重建。
         self.engine_pool_size: int = DEFAULT_ENGINE_POOL_SIZE
 
@@ -142,7 +144,8 @@ class EnginePool:
                 entry.dispose()
                 del self._entries[key]
             entry = _build_pooled_engine(cfg, role, schema, identities or self.identities,
-                                         pool_size=self.engine_pool_size, database=database)
+                                         pool_size=self.engine_pool_size, database=database,
+                                         ssh_keys=self.ssh_keys)
             self._entries[key] = entry
             return entry.engine
 
@@ -216,12 +219,13 @@ class EnginePool:
 def build_probe_engine(
     cfg: ConnectionConfig, role: Role = "reader",
     identities: dict[str, "SshIdentity"] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> _PooledEngine:
     """用给定配置临时建连（含隧道），不入池。调用方用完必须 .dispose()。
 
     用于"测试连接/权限探测"——针对表单里尚未保存的配置，不影响 EnginePool。
     """
-    return _build_pooled_engine(cfg, role, identities=identities)
+    return _build_pooled_engine(cfg, role, identities=identities, ssh_keys=ssh_keys)
 
 
 def _build_pooled_engine(
@@ -229,6 +233,7 @@ def _build_pooled_engine(
     identities: dict[str, "SshIdentity"] | None = None,
     pool_size: int = DEFAULT_ENGINE_POOL_SIZE,
     database: str | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> _PooledEngine:
     tunnel: SSHTunnel | None = None
     host, port = cfg.host, cfg.port
@@ -237,7 +242,7 @@ def _build_pooled_engine(
     if cfg.engine != "sqlite" and cfg.jump_hosts:
         default_port = get_driver(cfg.engine).default_port or 3306
         tunnel = open_tunnel(cfg.host, cfg.port or default_port,
-                             cfg.jump_hosts, cfg.ssh_options, identities)
+                             cfg.jump_hosts, cfg.ssh_options, identities, ssh_keys)
         host, port = "127.0.0.1", tunnel.local_port
 
     try:

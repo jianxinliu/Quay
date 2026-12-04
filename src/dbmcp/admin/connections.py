@@ -93,31 +93,59 @@ def _field(label: str, name: str, value: object = "", *, ph: str = "", typ: str 
 
 
 def _ident_select(selected: str, identities: list[str]) -> str:
-    """跳板行里的证书下拉：空值＝内联路径，其余为证书库名字。"""
-    opts = [f"<option value=''{'' if selected else ' selected'}>（内联路径）</option>"]
+    """跳板行里的证书下拉：空值＝内联填写，其余为 SSH 配置库里的名字。"""
+    opts = [f"<option value=''{'' if selected else ' selected'}>不引用，就地填写</option>"]
     for n in identities:
         opts.append(f"<option value='{_esc(n)}'{' selected' if n == selected else ''}>{_esc(n)}</option>")
-    return f"<select name='hop_identity' class='hop-ident' style='padding:5px'>{''.join(opts)}</select>"
+    return f"<select name='hop_identity' class='hop-ident'>{''.join(opts)}</select>"
 
 
-def _hop_row(hop, identities: list[str]) -> str:  # noqa: ANN001
-    """一行跳板配置：host / user / port / 证书 / 内联 key。hop=None 为空行模板。"""
+def _key_select(name: str, selected: str, keys: list[str], legacy_path: str = "",
+                cls: str = "", empty_label: str = "不指定") -> str:
+    """私钥下拉：选项是私钥库里的名字。
+
+    legacy_path 是旧配置里直接写的路径：作为一个单独选项保留并默认选中，
+    原样保存不丢，用户改选私钥库里的某一把时才被替换。
+    """
+    opts = [f"<option value=''{'' if (selected or legacy_path) else ' selected'}>"
+            f"{_esc(empty_label)}</option>"]
+    if legacy_path:
+        opts.append(f"<option value='{_LEGACY_KEY}'{'' if selected else ' selected'}>"
+                    f"路径 {_esc(legacy_path)}</option>")
+    for n in keys:
+        opts.append(f"<option value='{_esc(n)}'{' selected' if n == selected else ''}>{_esc(n)}</option>")
+    return (f"<select name='{name}' class='{cls}' aria-label='私钥'>{''.join(opts)}"
+            f"<option value='{_NEW_KEY}'>＋ 新增私钥…</option></select>")
+
+
+# 私钥下拉里的两个特殊值：保留旧路径 / 就地新增一把（选它时前端弹出新增条，不会被提交）
+_LEGACY_KEY = "__path__"
+_NEW_KEY = "__new__"
+
+
+def _hop_row(hop, identities: list[str], keys: list[str] | None = None) -> str:  # noqa: ANN001
+    """一跳占一行：序号 / SSH 配置 / host / user / port / 私钥 / 删除。
+
+    SSH 配置放在最前：引用配置时后面三项都可留空继承，顺序反过来用户会先填一遍
+    再发现白填了。列名由跳板区顶部的列头统一给出；跳号由前端按 DOM 顺序重排。
+    """
     host = _esc(hop.host) if hop else ""
     user = _esc(hop.user or "") if hop else ""
     port = _esc(hop.port or "") if hop else ""
     identity = (hop.identity or "") if hop else ""
-    keyp = _esc(hop.key_path or "") if hop else ""
+    keyp = (hop.key_path or "") if hop else ""
+    key = (hop.key or "") if hop else ""
     return (
-        "<div class='hop-row' style='display:flex;gap:6px;align-items:center;"
-        "margin-bottom:6px;flex-wrap:wrap'>"
-        f"<input name='hop_host' value='{host}' placeholder='host（引用配置时可空）' style='width:170px'>"
-        f"<input name='hop_user' value='{user}' placeholder='user' style='width:88px'>"
-        f"<input name='hop_port' value='{port}' placeholder='22' style='width:60px'>"
+        "<div class='hop-row'>"
+        "<span class='hop-no'>1</span>"
         f"{_ident_select(identity, identities)}"
-        f"<input name='hop_key_path' class='hop-key' value='{keyp}' "
-        "placeholder='/path/key（内联）' style='width:180px'>"
-        "<button type='button' class='btn btn-ghost hop-del' "
-        "style='padding:2px 9px'>✕</button></div>"
+        f"<input name='hop_host' value='{host}' placeholder='主机' aria-label='主机'>"
+        f"<input name='hop_user' value='{user}' placeholder='用户' aria-label='用户'>"
+        f"<input name='hop_port' value='{port}' placeholder='22' aria-label='端口'>"
+        f"{_key_select('hop_key', key, keys or [], legacy_path='' if key else keyp, cls='hop-key')}"
+        f"<input type='hidden' name='hop_key_path' value='{_esc(keyp)}'>"
+        "<button type='button' class='hop-del' title='删除这一跳'>✕</button>"
+        "</div>"
     )
 
 
@@ -125,13 +153,15 @@ def _parse_hop_rows(f) -> list[dict]:  # noqa: ANN001
     """从表单的平行数组字段还原跳板列表。
 
     一行保留的条件：填了 host **或** 引用了一条 SSH 配置（identity）——仅引用配置时
-    host/user/port 可留空，由配置继承。两者都空的行才跳过。
+    host/user/port 可留空，由配置继承。两者都空的行才跳过。私钥 hop_key 是私钥库名字；
+    取特殊值时用同一行隐藏的 hop_key_path（旧配置里的路径）。
     """
     hosts = f.getlist("hop_host")
     users = f.getlist("hop_user")
     ports = f.getlist("hop_port")
     idents = f.getlist("hop_identity")
-    keys = f.getlist("hop_key_path")
+    key_paths = f.getlist("hop_key_path")
+    keys = f.getlist("hop_key")
 
     def _at(seq, i):  # noqa: ANN001
         return str(seq[i]).strip() if i < len(seq) else ""
@@ -152,13 +182,23 @@ def _parse_hop_rows(f) -> list[dict]:  # noqa: ANN001
             hop["port"] = int(_at(ports, i))
         if identity:
             hop["identity"] = identity
-        elif _at(keys, i):
-            hop["key_path"] = _at(keys, i)
+        key = _at(keys, i)
+        if not keys:
+            # 请求里根本没有 hop_key（老页面或脚本直接 POST）：按旧规则用内联路径
+            if not identity and _at(key_paths, i):
+                hop["key_path"] = _at(key_paths, i)
+        elif key == _LEGACY_KEY:
+            # 旧配置里直接写的路径，用户没改选就原样保留
+            if _at(key_paths, i):
+                hop["key_path"] = _at(key_paths, i)
+        elif key and key != _NEW_KEY:
+            hop["key"] = key
         out.append(hop)
     return out
 
 
-def _connection_form(project: str, connection: str, cfg, identities: list[str]) -> str:  # noqa: ANN001
+def _connection_form(project: str, connection: str, cfg, identities: list[str],  # noqa: ANN001
+                     keys: list[str] | None = None) -> str:
     """连接增删改表单。编辑时锁定 project/connection，密码留空表示不改。
 
     按「身份 → 连到哪 → 用什么账号 → 怎么到达 → 取多少/给 agent 看多少」分区，
@@ -176,8 +216,9 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str]) 
         for e in ("local", "dev", "staging", "prod")
     )
     ssh_extra = " ".join(cfg.ssh_options) if cfg and cfg.ssh_options else ""
-    hop_rows = "".join(_hop_row(h, identities) for h in (cfg.jump_hosts if cfg else []))
-    empty_hop = _hop_row(None, identities)
+    keys = keys or []
+    hop_rows = "".join(_hop_row(h, identities, keys) for h in (cfg.jump_hosts if cfg else []))
+    empty_hop = _hop_row(None, identities, keys)
     masks = ", ".join(cfg.policy.mask_columns) if cfg else ""
     mask_mode = "" if not cfg or cfg.policy.mask_default_patterns is None else (
         "1" if cfg.policy.mask_default_patterns else "0")
@@ -244,12 +285,21 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str]) 
 
     ssh = _set_section(
         "SSH 跳板链",
-        "按顺序打通，最后一跳落地转发到上面填的数据库地址。无跳板 = 直连。"
-        "每跳可引用一条<a href='/admin/settings?tab=ssh'>已保存的 SSH 配置</a>"
-        "（主机/用户/私钥都从配置来，跳板处留空即继承），也可以就地填内联主机与私钥。",
+        "按顺序打通，最后一跳转发到上面的数据库地址；无跳板即直连。"
+        "可引用<a href='/admin/settings?tab=ssh'>已保存的 SSH 配置和私钥</a>，主机等留空即继承。",
         f"<div class='set-row wide'><div class='ctl' style='margin-top:0'>"
+        "<div id='hop-path' class='hop-diagram'></div>"
+        "<div class='hop-head'><span></span><span>SSH 配置</span><span>主机</span>"
+        "<span>用户</span><span>端口</span><span>私钥</span><span></span></div>"
         f"<div id='hops'>{hop_rows}</div>"
         f"<template id='hop-tpl'>{empty_hop}</template>"
+        "<div id='newkey-bar' class='newkey-bar' hidden>"
+        "<span class='nk-tt'>新增私钥</span>"
+        "<input id='nk-name' placeholder='名字，如 work' aria-label='私钥名'>"
+        "<input id='nk-path' placeholder='~/.ssh/id_ed25519' aria-label='私钥路径'>"
+        "<button type='button' id='nk-save' class='btn btn-primary btn-sm'>保存</button>"
+        "<button type='button' id='nk-cancel' class='btn btn-ghost btn-sm'>取消</button>"
+        "<span id='nk-err' class='nk-err'></span></div>"
         "<button type='button' id='add-hop' class='btn btn-ghost btn-sm'>＋ 加一跳</button>"
         "</div></div>"
         + _set_row("ssh_options_extra", "其它 ssh 选项",
@@ -290,8 +340,8 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str]) 
     return f"""<div id="conn-err" class="errbar" style="display:none"></div>
 <form id="conn-form" method="post" action="/admin/connections/save">
 {basic}{where}{creds}{ssh}{policy}{mask}
- <div id="conn-test-result" style="display:none"></div>
  <div class="conn-actions">
+  <div id="conn-test-result" class="test-pop" role="status" aria-live="polite" hidden></div>
   <button class="btn btn-ghost" type="button" id="btn-test">测试连接</button>
   <button class="btn btn-ghost" type="button" id="btn-test-ssh">测试 SSH 隧道</button>
   <span class="spacer"></span>
@@ -305,21 +355,124 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str]) 
   var err = document.getElementById('conn-err');
   if (!form) return;
 
-  // SSH 跳板行：选证书时隐藏内联 key 输入；可增删
+  // SSH 跳板：每跳一行，引用 SSH 配置时主机/用户/端口留空即继承（占位符显示「继承」），可增删；
+  // 顶部路径条把整条链（本机 → 各跳 → 数据库）连成一句话，一眼看出流量怎么走。
   var hops = document.getElementById('hops');
   var hopTpl = document.getElementById('hop-tpl');
+  var hopPath = document.getElementById('hop-path');
+  function esc(t){{ return String(t).replace(/[&<>"']/g, function(c){{
+    return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]; }}); }}
+  // 示意图：本机 →(SSH)→ 跳板… →(转发)→ 数据库。数据库地址是「从最后一跳看过去」的，
+  // 填 127.0.0.1 指的是跳板机自己——这是最常见的误解，所以在数据库节点下直接写明。
+  var ICON = {{
+    me: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg>',
+    hop: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/></svg>',
+    db: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/></svg>'
+  }};
+  function node(kind, role, addr, sub){{
+    return '<div class="hd-node hd-' + kind + '"><span class="hd-ic">' + ICON[kind] + '</span>'
+      + '<span class="hd-role">' + role + '</span>'
+      + '<span class="hd-addr" title="' + esc(addr) + '">' + esc(addr) + '</span>'
+      + (sub ? '<span class="hd-sub">' + sub + '</span>' : '') + '</div>';
+  }}
+  function link(label){{ return '<div class="hd-link"><span>' + label + '</span></div>'; }}
+  function renderHops(){{
+    if (!hops) return;
+    var rows = hops.querySelectorAll('.hop-row');
+    var parts = [node('me', '本机', 'Quay', '')];
+    Array.prototype.forEach.call(rows, function(row, i){{
+      row.querySelector('.hop-no').textContent = i + 1;
+      var h = row.querySelector('[name=hop_host]').value.trim();
+      var u = row.querySelector('[name=hop_user]').value.trim();
+      var id = row.querySelector('.hop-ident').value;
+      var addr = h || id || '未填主机';
+      var sub = u ? '用户 ' + esc(u) : (id ? '引用 SSH 配置' : '');
+      parts.push(link('SSH'));
+      parts.push(node('hop', '跳板 ' + (i + 1), addr, sub));
+    }});
+    var dbh = form.querySelector('[name=host]').value.trim();
+    var dbp = form.querySelector('[name=port]').value.trim();
+    parts.push(link(rows.length ? '转发' : '直连'));
+    parts.push(node('db', '数据库', dbh ? dbh + (dbp ? ':' + dbp : '') : '未填地址',
+      rows.length ? '从跳板 ' + rows.length + ' 访问的地址' : ''));
+    hopPath.innerHTML = parts.join('');
+  }}
+  // 私钥下拉：选「＋ 新增私钥…」时弹出就地新增条，存进私钥库后所有下拉同步出现并选中
+  var nkBar = document.getElementById('newkey-bar');
+  var nkName = document.getElementById('nk-name');
+  var nkPath = document.getElementById('nk-path');
+  var nkErr = document.getElementById('nk-err');
+  var nkTarget = null;
+  function openNewKey(sel){{
+    nkTarget = sel; nkErr.textContent = '';
+    nkBar.hidden = false; nkName.focus();
+  }}
+  function closeNewKey(){{ nkBar.hidden = true; nkTarget = null; nkName.value = ''; nkPath.value = ''; }}
+  function addKeyOption(sel, name){{
+    var o = document.createElement('option'); o.value = name; o.textContent = name;
+    sel.insertBefore(o, sel.querySelector('option[value="{_NEW_KEY}"]'));
+  }}
+  if (nkBar) {{
+    document.getElementById('nk-cancel').addEventListener('click', closeNewKey);
+    // 新增条在连接表单里面：回车默认会提交整张连接表单，这里改成保存私钥
+    [nkName, nkPath].forEach(function(inp){{
+      inp.addEventListener('keydown', function(e){{
+        if (e.key === 'Enter') {{ e.preventDefault(); document.getElementById('nk-save').click(); }}
+      }});
+    }});
+    document.getElementById('nk-save').addEventListener('click', async function(){{
+      var fd = new FormData(); fd.append('name', nkName.value.trim()); fd.append('path', nkPath.value.trim());
+      nkErr.textContent = '';
+      try {{
+        var resp = await fetch('/admin/ssh-keys/save', {{method:'POST', headers:{{'Accept':'application/json'}}, body:fd}});
+        var d = await resp.json();
+        if (!d.ok) {{ nkErr.textContent = d.error || '保存失败'; return; }}
+        var sels = Array.prototype.slice.call(form.querySelectorAll('select.hop-key'))
+          .concat(Array.prototype.slice.call(hopTpl.content.querySelectorAll('select.hop-key')));
+        sels.forEach(function(sel){{
+          if (!sel.querySelector('option[value="' + CSS.escape(d.name) + '"]')) addKeyOption(sel, d.name);
+        }});
+        if (nkTarget) {{ nkTarget.value = d.name; nkTarget.dataset.prev = d.name; }}
+        closeNewKey();
+      }} catch (ex) {{ nkErr.textContent = '请求失败：' + ex; }}
+    }});
+  }}
   function wireHop(row){{
     var sel = row.querySelector('.hop-ident');
     var key = row.querySelector('.hop-key');
-    function toggle(){{ key.style.display = sel.value ? 'none' : ''; }}
+    var inherit = [['hop_host', '主机'], ['hop_user', '用户'], ['hop_port', '22']];
+    key.dataset.prev = key.value;
+    key.addEventListener('change', function(){{
+      if (key.value === '{_NEW_KEY}') {{ key.value = key.dataset.prev || ''; openNewKey(key); }}
+      else key.dataset.prev = key.value;
+    }});
+    function toggle(){{
+      var ref = !!sel.value;
+      // 没在跳板上选私钥时：引用了配置就用配置里的；否则交给 ssh 自己找默认私钥
+      key.options[0].textContent = ref ? '用配置的私钥' : '不指定';
+      row.classList.toggle('is-ref', ref);
+      inherit.forEach(function(p){{
+        row.querySelector('[name=' + p[0] + ']').placeholder = ref ? '继承' : p[1];
+      }});
+      renderHops();
+    }}
     sel.addEventListener('change', toggle); toggle();
-    row.querySelector('.hop-del').addEventListener('click', function(){{ row.remove(); }});
+    ['hop_host', 'hop_user'].forEach(function(n){{
+      row.querySelector('[name=' + n + ']').addEventListener('input', renderHops);
+    }});
+    row.querySelector('.hop-del').addEventListener('click', function(){{ row.remove(); renderHops(); }});
   }}
   if (hops) Array.prototype.forEach.call(hops.querySelectorAll('.hop-row'), wireHop);
+  ['host', 'port'].forEach(function(n){{
+    var el = form.querySelector('[name=' + n + ']');
+    if (el) el.addEventListener('input', renderHops);
+  }});
+  renderHops();
   var addHop = document.getElementById('add-hop');
   if (addHop) addHop.addEventListener('click', function(){{
     var row = hopTpl.content.firstElementChild.cloneNode(true);
     hops.appendChild(row); wireHop(row);
+    row.querySelector('.hop-ident').focus();
   }});
 
   // 新增模式：引擎决定默认端口，local 环境默认 host 127.0.0.1（不覆盖用户手改的值）
@@ -371,32 +524,55 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str]) 
   engineSelV.addEventListener('change', applyEngineVisibility);
   applyEngineVisibility();
 
-  // 测试按钮：用当前表单值探测，结果 inline 显示，不保存
+  // 测试按钮：用当前表单值探测，不保存。结果弹在操作条正上方——操作条钉在底部，
+  // 弹层跟着它走，不管表单滚到哪都在视线里，不用再往上翻找结果框。
+  // 结果都会自动收起，失败的报错长、停得最久；鼠标停在弹层上时暂停计时，移开后重新计。
   var resultBox = document.getElementById('conn-test-result');
-  function showResult(ok, html){{
-    resultBox.style.display = 'block';
-    resultBox.style.padding = '10px 14px';
-    resultBox.style.borderRadius = '8px';
-    resultBox.style.fontSize = '14px';
-    resultBox.className = ok ? 'test-result ok' : 'test-result bad';
-    resultBox.innerHTML = html;
+  var popTimer = null, popKind = '', popHover = false;
+  var POP_MS = {{ok: 5000, warn: 8000, bad: 10000}};
+  function armHide(){{
+    clearTimeout(popTimer);
+    // 测试中鼠标就停在弹层上时，结果回来也先不计时，等移开再算
+    if (POP_MS[popKind] && !popHover) popTimer = setTimeout(hideResult, POP_MS[popKind]);
   }}
-  async function runTest(url, btn){{
-    resultBox.style.display = 'none';
+  // 弹层在鼠标底下被收起时浏览器不一定补发 mouseleave，悬停标记在这里一并清掉
+  function hideResult(){{ resultBox.hidden = true; popHover = false; clearTimeout(popTimer); }}
+  function showResult(kind, title, detail){{
+    clearTimeout(popTimer);
+    var icon = {{ok: '✓', bad: '✕', warn: '!', busy: ''}}[kind];
+    resultBox.className = 'test-pop ' + kind;
+    resultBox.innerHTML =
+      '<span class="tp-icon">' + (kind === 'busy' ? '<i class="tp-spin"></i>' : icon) + '</span>'
+      + '<div class="tp-body"><div class="tp-title">' + title + '</div>'
+      + (detail ? '<div class="tp-detail">' + detail + '</div>' : '') + '</div>'
+      + (kind === 'busy' ? '' : '<button type="button" class="tp-close" title="关闭">✕</button>');
+    resultBox.hidden = false;
+    var c = resultBox.querySelector('.tp-close');
+    if (c) c.addEventListener('click', hideResult);
+    popKind = kind; armHide();
+  }}
+  resultBox.addEventListener('mouseenter', function(){{ popHover = true; clearTimeout(popTimer); }});
+  resultBox.addEventListener('mouseleave', function(){{ popHover = false; if (!resultBox.hidden) armHide(); }});
+  document.addEventListener('keydown', function(e){{
+    if (e.key === 'Escape' && !resultBox.hidden) {{ hideResult(); e.stopPropagation(); }}
+  }}, true);
+  async function runTest(url, btn, label){{
     btn.disabled = true; var old = btn.textContent; btn.textContent = '测试中…';
+    showResult('busy', label + '中…', '');
     try {{
       var resp = await fetch(url, {{method:'POST', headers:{{'Accept':'application/json'}}, body:new FormData(form)}});
       var d = await resp.json();
-      var msg = (d.ok ? '✓ ' : '✗ ') + (d.message || '');
-      if (d.detail) msg += '<br><span style="font-size:13px">' + d.detail + '</span>';
-      showResult(d.ok, msg);
-    }} catch (ex) {{ showResult(false, '✗ 请求失败：' + ex); }}
+      // 连得上但账号权限过高：不算失败，用警告色提醒
+      var kind = !d.ok ? 'bad' : (d.privileged ? 'warn' : 'ok');
+      showResult(kind, esc(d.message || (d.ok ? '成功' : '失败')),
+                 esc(d.detail || '').split(' · ').join('<br>'));
+    }} catch (ex) {{ showResult('bad', '请求失败', esc(String(ex))); }}
     finally {{ btn.disabled = false; btn.textContent = old; }}
   }}
   var bt = document.getElementById('btn-test');
   var bs = document.getElementById('btn-test-ssh');
-  if (bt) bt.addEventListener('click', function(){{ runTest('/admin/connections/test', bt); }});
-  if (bs) bs.addEventListener('click', function(){{ runTest('/admin/connections/test-ssh', bs); }});
+  if (bt) bt.addEventListener('click', function(){{ runTest('/admin/connections/test', bt, '测试连接'); }});
+  if (bs) bs.addEventListener('click', function(){{ runTest('/admin/connections/test-ssh', bs, '测试 SSH 隧道'); }});
 
   form.addEventListener('submit', async function(e){{
     e.preventDefault();
@@ -512,7 +688,8 @@ def _connections_body(service: "DbmService", editing: str | None) -> str:
         "<div class='errbar' style='margin-bottom:14px'>未安装 keyring，密码无法安全存储。"
         "请先 <code>pip install 'db-manage-mcp[keyring]'</code> 再重启服务。</div>")
 
-    form = _connection_form(e_project, e_conn, edit_cfg, sorted(service.config.ssh_identities))
+    form = _connection_form(e_project, e_conn, edit_cfg, sorted(service.config.ssh_identities),
+                            sorted(service.config.ssh_keys))
     back = "/admin/settings?tab=connections"
     auto_open = "document.getElementById('conn-modal').classList.add('open');" if edit_cfg else ""
     title = f"编辑 {_esc(e_project)}/{_esc(e_conn)}" if edit_cfg else "新增连接"
@@ -538,70 +715,102 @@ def _connections_body(service: "DbmService", editing: str | None) -> str:
     )
 
 
+def _del_button(action: str, name: str, refs: list[str], what: str) -> str:
+    if refs:
+        return ("<button class='btn btn-ghost btn-sm' disabled "
+                f"title='被引用，不能删除：{_esc('、'.join(refs))}'>删除</button>")
+    return (f"<form method='post' action='{action}' style='display:inline' "
+            "onsubmit='return dbmConfirm(this)'>"
+            f"<input type='hidden' name='name' value='{_esc(name)}'>"
+            f"<button class='btn btn-reject btn-sm' title='删除这条{what}'>删除</button></form>")
+
+
+def _refs_html(refs: list[str]) -> str:
+    return "、".join(_esc(r) for r in refs) if refs else "<span class='muted'>—</span>"
+
+
 def _ssh_identities_body(service: "DbmService") -> str:
-    """SSH 配置库（系统设置『SSH 配置』tab）：列表 + 新增表单。只存路径引用。
+    """系统设置『SSH』tab：私钥库 + SSH 配置库。都只存路径引用，绝不读取或存储密钥内容。
 
-    一条 SSH 配置 = 主机/用户/端口/私钥/known_hosts。连接的跳板可直接引用一条配置，
-    跳板处不必再重复填主机等（跳板留空即继承本配置）。
+    私钥库 = 名字 → 私钥路径，跳板和 SSH 配置按名字引用，换钥只改一处。
+    SSH 配置 = 主机/用户/端口/私钥/known_hosts，跳板引用后留空的字段从这里继承。
     """
-    from ..connections import identity_referers
+    from ..connections import identity_referers, key_referers
 
-    idents = service.config.ssh_identities
+    cfg = service.config
+    keys = sorted(cfg.ssh_keys)
+
+    key_rows = "".join(
+        f"<tr><td><code>{_esc(n)}</code></td><td class='mono'><code>{_esc(cfg.ssh_keys[n])}</code></td>"
+        f"<td class='muted'>{_refs_html(key_referers(cfg, n))}</td>"
+        f"<td class='acts'>{_del_button('/admin/ssh-keys/delete', n, key_referers(cfg, n), '私钥')}</td></tr>"
+        for n in keys) or "<tr><td colspan='4' class='muted'>还没有私钥</td></tr>"
+    # 已经在用、但还没收进私钥库的路径（旧配置都是直接写路径）：点一下填进下面的表单
+    in_lib = set(cfg.ssh_keys.values())
+    used = sorted({p for p in (
+        [i.key_path for i in cfg.ssh_identities.values()]
+        + [h.key_path for proj in cfg.projects.values()
+           for c in proj.connections.values() for h in c.jump_hosts]) if p and p not in in_lib})
+    suggest = ("<div class='ssh-suggest'><span class='muted'>已在用的路径：</span>"
+               + "".join(f"<button type='button' class='chip-btn' data-path='{_esc(p)}'>{_esc(p)}</button>"
+                         for p in used)
+               + "</div><script>document.querySelectorAll('.ssh-suggest .chip-btn').forEach(function(b){"
+                 "b.addEventListener('click',function(){var f=document.getElementById('key-add');"
+                 "var p=b.dataset.path;f.path.value=p;"
+                 "if(!f.name.value)f.name.value=p.split('/').pop().replace(/^id_/,'');"
+                 "f.name.focus();});});</script>") if used else ""
+    key_card = (
+        "<section class='set-sec'><header><h3>私钥</h3>"
+        "<p>给私钥起个名字，跳板和 SSH 配置按名字引用。同名保存即更新路径。"
+        "私钥权限需 ≤600。</p></header>"
+        "<div class='tablewrap'><table class='ssh-tbl'>"
+        "<colgroup><col style='width:160px'><col><col style='width:220px'><col style='width:80px'></colgroup>"
+        "<tr><th>名字</th><th>路径</th><th>被引用</th><th></th></tr>"
+        f"{key_rows}</table></div>"
+        f"{suggest}<form class='ssh-add' id='key-add' method='post' action='/admin/ssh-keys/save'>"
+        "<input name='name' placeholder='名字，如 work' aria-label='私钥名' required>"
+        "<input name='path' placeholder='~/.ssh/id_ed25519' aria-label='私钥路径' required class='grow'>"
+        "<button class='btn btn-primary btn-sm' type='submit'>保存私钥</button></form></section>")
+
+    idents = cfg.ssh_identities
     rows = []
     for name in sorted(idents):
         ident = idents[name]
-        refs = identity_referers(service.config, name)
-        ref_txt = "、".join(refs) if refs else "<span class='muted'>—</span>"
-        kh = f"<code>{_esc(ident.known_hosts_path)}</code>" if ident.known_hosts_path \
-            else "<span class='muted'>—</span>"
+        refs = identity_referers(cfg, name)
         target = ident.host or ""
         if target and ident.user:
             target = f"{ident.user}@{target}"
         if target and ident.port:
             target += f":{ident.port}"
         target_html = f"<code>{_esc(target)}</code>" if target else "<span class='muted'>—</span>"
-        if refs:
-            del_btn = ("<button class='btn btn-ghost' disabled "
-                       "style='padding:3px 11px;font-size:12.5px' "
-                       "title='被连接引用，不能删除'>删除</button>")
-        else:
-            del_btn = (
-                "<form method='post' action='/admin/ssh-identities/delete' style='display:inline' "
-                "onsubmit='return dbmConfirm(this)'>"
-                f"<input type='hidden' name='name' value='{_esc(name)}'>"
-                "<button class='btn btn-reject' style='padding:3px 11px;font-size:12.5px'>删除</button></form>")
+        key_html = (f"<span class='tag'>{_esc(ident.key)}</span>" if ident.key
+                    else f"<code title='直接写的路径'>{_esc(ident.key_path or '')}</code>")
+        kh = (f"<code>{_esc(ident.known_hosts_path)}</code>" if ident.known_hosts_path
+              else "<span class='muted'>—</span>")
         rows.append(
-            f"<tr><td><code>{_esc(name)}</code></td>"
-            f"<td class='mono'>{target_html}</td>"
-            f"<td class='mono'><code>{_esc(ident.key_path)}</code></td>"
-            f"<td class='mono'>{kh}</td><td class='muted mono'>{ref_txt}</td>"
-            f"<td style='white-space:nowrap'>{del_btn}</td></tr>"
-        )
-    table = "".join(rows) or '<tr><td colspan="6" class="muted">（无配置）</td></tr>'
-    return (
-        "<div class='card'><h2 style='margin-top:0'>SSH 配置库</h2>"
-        "<p class='muted' style='margin-top:-4px'>可复用的 SSH 配置（主机/用户/端口/私钥/known_hosts）。"
-        "新建连接的跳板可直接引用，跳板处不必再重复填主机。只保存<b>路径引用</b>，绝不读取或存储密钥内容。</p>"
-        "<div class='tablewrap'><table><tr><th>名字</th><th>主机（user@host:port）</th><th>私钥路径</th>"
-        "<th>known_hosts</th><th>被引用</th><th>操作</th></tr>"
-        f"{table}</table></div></div>"
-        "<div class='card' style='max-width:620px'><h2 style='margin-top:0'>新增 / 覆盖配置</h2>"
-        "<form method='post' action='/admin/ssh-identities/save'>"
-        "<div class='row'>"
-        f"<div>{_field('名字', 'name', ph='prod-bastion', width='200px')}</div>"
-        f"<div>{_field('主机 host（可选）', 'host', ph='bastion.example.com', width='320px')}</div>"
-        "</div><div class='row'>"
-        f"<div>{_field('用户 user（可选）', 'user', ph='ops', width='150px')}</div>"
-        f"<div>{_field('端口 port（可选）', 'port', ph='22', typ='number', width='110px')}</div>"
-        "</div><div class='row'>"
-        f"<div>{_field('私钥路径', 'key_path', ph='~/.ssh/prod_key', width='320px')}</div>"
-        "</div><div class='row'>"
-        f"<div>{_field('known_hosts 路径（可选）', 'known_hosts_path', ph='~/.ssh/known_hosts_prod', width='320px')}</div>"
-        "</div>"
-        "<div class='muted' style='margin:4px 0 10px'>同名覆盖即更新。主机/用户/端口留空则由跳板处填写。"
-        "私钥需权限≤600，否则 ssh 会拒绝。</div>"
-        "<button class='btn btn-primary' type='submit'>保存配置</button></form></div>"
-    )
+            f"<tr><td><code>{_esc(name)}</code></td><td class='mono'>{target_html}</td>"
+            f"<td class='mono'>{key_html}</td><td class='mono'>{kh}</td>"
+            f"<td class='muted'>{_refs_html(refs)}</td>"
+            f"<td class='acts'>{_del_button('/admin/ssh-identities/delete', name, refs, 'SSH 配置')}</td></tr>")
+    table = "".join(rows) or "<tr><td colspan='6' class='muted'>还没有 SSH 配置</td></tr>"
+    key_opts = "".join(f"<option value='{_esc(n)}'>{_esc(n)}</option>" for n in keys)
+    ident_card = (
+        "<section class='set-sec'><header><h3>SSH 配置</h3>"
+        "<p>一台常用跳板机的主机、用户、端口和私钥。连接的跳板引用它后，留空的字段从这里继承。"
+        "同名保存即覆盖。</p></header>"
+        "<div class='tablewrap'><table class='ssh-tbl'>"
+        "<tr><th>名字</th><th>主机</th><th>私钥</th><th>known_hosts</th><th>被引用</th><th></th></tr>"
+        f"{table}</table></div>"
+        "<form class='ssh-add ssh-add-ident' method='post' action='/admin/ssh-identities/save'>"
+        "<input name='name' placeholder='名字，如 prod-bastion' aria-label='配置名' required>"
+        "<input name='host' placeholder='主机（可选）' aria-label='主机' class='grow'>"
+        "<input name='user' placeholder='用户' aria-label='用户' class='w-user'>"
+        "<input name='port' placeholder='22' aria-label='端口' type='number' class='w-port'>"
+        "<select name='key' aria-label='私钥' required>"
+        f"<option value=''>{'选择私钥' if keys else '先在上面添加私钥'}</option>{key_opts}</select>"
+        "<input name='known_hosts_path' placeholder='known_hosts（可选）' aria-label='known_hosts 路径' class='grow'>"
+        "<button class='btn btn-primary btn-sm' type='submit'>保存配置</button></form></section>")
+    return key_card + ident_card
 
 
 def mount(ctx: AdminContext) -> None:
@@ -685,12 +894,13 @@ def mount(ctx: AdminContext) -> None:
         try:
             service.upsert_ssh_identity(
                 str(f.get("name") or "").strip(),
-                str(f.get("key_path") or "").strip(),
+                str(f.get("key_path") or "").strip() or None,
                 str(f.get("known_hosts_path") or "").strip() or None,
                 _caller(req),
                 host=str(f.get("host") or "").strip() or None,
                 user=str(f.get("user") or "").strip() or None,
                 port=str(f.get("port") or "").strip() or None,
+                key=str(f.get("key") or "").strip() or None,
             )
         except ConnectionAdminError as e:
             body = (f"<div class='card'><h2>保存失败</h2><p style='color:var(--danger-ink)'>{_esc(e)}</p>"
@@ -705,6 +915,39 @@ def mount(ctx: AdminContext) -> None:
         f = await req.form()
         try:
             service.delete_ssh_identity(str(f.get("name") or "").strip(), _caller(req))
+        except ConnectionAdminError as e:
+            body = (f"<div class='card'><h2>删除失败</h2><p style='color:var(--danger-ink)'>{_esc(e)}</p>"
+                    "<a href='/admin/settings?tab=ssh'>← 返回</a></div>")
+            return HTMLResponse(_page("删除失败", body, theme=ctx._theme()), status_code=400)
+        return RedirectResponse(url="/admin/settings?tab=ssh", status_code=303)
+
+    @mcp.custom_route("/admin/ssh-keys/save", methods=["POST"])
+    @guard
+    async def _ssh_key_save(req: Request) -> Response:
+        """保存一把私钥。连接弹窗里「就地新增」走 JSON，SSH 设置页走表单提交后跳回。"""
+        from ..connections import ConnectionAdminError
+        f = await req.form()
+        name = str(f.get("name") or "").strip()
+        wants_json = "application/json" in req.headers.get("accept", "")
+        try:
+            service.upsert_ssh_key(name, str(f.get("path") or "").strip(), _caller(req))
+        except ConnectionAdminError as e:
+            if wants_json:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+            body = (f"<div class='card'><h2>保存失败</h2><p style='color:var(--danger-ink)'>{_esc(e)}</p>"
+                    "<a href='/admin/settings?tab=ssh'>← 返回</a></div>")
+            return HTMLResponse(_page("保存失败", body, theme=ctx._theme()), status_code=400)
+        if wants_json:
+            return JSONResponse({"ok": True, "name": name})
+        return RedirectResponse(url="/admin/settings?tab=ssh", status_code=303)
+
+    @mcp.custom_route("/admin/ssh-keys/delete", methods=["POST"])
+    @guard
+    async def _ssh_key_delete(req: Request) -> Response:
+        from ..connections import ConnectionAdminError
+        f = await req.form()
+        try:
+            service.delete_ssh_key(str(f.get("name") or "").strip(), _caller(req))
         except ConnectionAdminError as e:
             body = (f"<div class='card'><h2>删除失败</h2><p style='color:var(--danger-ink)'>{_esc(e)}</p>"
                     "<a href='/admin/settings?tab=ssh'>← 返回</a></div>")

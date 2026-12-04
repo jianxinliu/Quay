@@ -72,6 +72,33 @@ class TestResolveJumpHosts:
         with pytest.raises(TunnelError, match="不存在"):
             resolve_jump_hosts([JumpHost(host="b", identity="ghost")], {})
 
+    def test_hop_key_from_library(self):
+        hops = resolve_jump_hosts([JumpHost(host="b", key="work")], {}, {"work": "/k/work"})
+        assert hops[0].key_path == "/k/work"
+
+    def test_identity_key_from_library(self):
+        idents = {"id1": SshIdentity(host="b", key="work")}
+        hops = resolve_jump_hosts([JumpHost(identity="id1")], idents, {"work": "/k/work"})
+        assert hops[0].host == "b" and hops[0].key_path == "/k/work"
+
+    def test_hop_key_overrides_identity_key(self):
+        """跳板上显式选了私钥就是要覆盖 SSH 配置里的那把。"""
+        idents = {"id1": SshIdentity(host="b", key_path="/k/from-ident")}
+        hops = resolve_jump_hosts([JumpHost(identity="id1", key="work")], idents,
+                                  {"work": "/k/work"})
+        assert hops[0].key_path == "/k/work"
+
+    def test_unknown_key_rejected(self):
+        with pytest.raises(TunnelError, match="私钥 'ghost' 不存在"):
+            resolve_jump_hosts([JumpHost(host="b", key="ghost")], {}, {"work": "/k"})
+        with pytest.raises(TunnelError, match="私钥 'ghost' 不存在"):
+            resolve_jump_hosts([JumpHost(identity="id1")],
+                               {"id1": SshIdentity(host="b", key="ghost")}, {})
+
+    def test_identity_requires_some_key(self):
+        with pytest.raises(ValueError, match="私钥"):
+            SshIdentity(host="b")
+
     def test_legacy_string_no_key(self):
         hops = resolve_jump_hosts(["alice@b1:22", "b2"], {})
         assert [h.hostspec() for h in hops] == ["alice@b1:22", "b2"]

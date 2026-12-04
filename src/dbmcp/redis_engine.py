@@ -50,6 +50,7 @@ class RedisPool:
         self._idle_reclaim_s = idle_reclaim_s
         # SSH 证书库活引用；service 构造时指向 AppConfig.ssh_identities
         self.identities: dict[str, SshIdentity] | None = None
+        self.ssh_keys: dict[str, str] | None = None
 
     def get(
         self, project: str, connection: str, cfg: ConnectionConfig,
@@ -65,7 +66,8 @@ class RedisPool:
             if entry is not None:
                 entry.dispose()
                 del self._entries[key]
-            entry = _build_client(cfg, role, db=eff_db, identities=self.identities)
+            entry = _build_client(cfg, role, db=eff_db, identities=self.identities,
+                                  ssh_keys=self.ssh_keys)
             self._entries[key] = entry
             return entry.client
 
@@ -129,19 +131,21 @@ class RedisPool:
 def build_probe_client(
     cfg: ConnectionConfig, role: Role = "reader",
     identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> _PooledRedis:
     """临时建 Redis 客户端（含隧道），已 PING。调用方用完必须 .dispose()。"""
-    return _build_client(cfg, role, identities=identities)
+    return _build_client(cfg, role, identities=identities, ssh_keys=ssh_keys)
 
 
 def _build_client(
     cfg: ConnectionConfig, role: Role, db: int | None = None,
     identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> _PooledRedis:
     tunnel: SSHTunnel | None = None
     host, port = cfg.host or "127.0.0.1", cfg.port or 6379
     if cfg.jump_hosts:
-        tunnel = open_tunnel(host, port, cfg.jump_hosts, cfg.ssh_options, identities)
+        tunnel = open_tunnel(host, port, cfg.jump_hosts, cfg.ssh_options, identities, ssh_keys)
         host, port = "127.0.0.1", tunnel.local_port
 
     user, password = None, None

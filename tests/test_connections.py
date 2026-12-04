@@ -125,7 +125,7 @@ class TestPrivilegeGate:
     def test_readonly_account_saves(self, empty_config, fake_keyring, monkeypatch):
         from dbmcp.probe import ProbeResult
         monkeypatch.setattr("dbmcp.probe.probe_connection",
-                            lambda cfg, pw, ident=None: ProbeResult(ok=True, has_write=False, is_superuser=False))
+                            lambda cfg, pw, ident=None, ssh_keys=None: ProbeResult(ok=True, has_write=False, is_superuser=False))
         cfg, path = empty_config
         self._upsert(ConnectionManager(cfg, path))
         assert cfg.get_connection("local", "c").host == "db"
@@ -133,7 +133,7 @@ class TestPrivilegeGate:
     def test_write_account_blocked(self, empty_config, fake_keyring, monkeypatch):
         from dbmcp.probe import ProbeResult
         monkeypatch.setattr("dbmcp.probe.probe_connection",
-                            lambda cfg, pw, ident=None: ProbeResult(ok=True, has_write=True, is_superuser=False))
+                            lambda cfg, pw, ident=None, ssh_keys=None: ProbeResult(ok=True, has_write=True, is_superuser=False))
         cfg, path = empty_config
         with pytest.raises(ConnectionAdminError, match="写权限"):
             self._upsert(ConnectionManager(cfg, path))
@@ -141,7 +141,7 @@ class TestPrivilegeGate:
     def test_superuser_blocked(self, empty_config, fake_keyring, monkeypatch):
         from dbmcp.probe import ProbeResult
         monkeypatch.setattr("dbmcp.probe.probe_connection",
-                            lambda cfg, pw, ident=None: ProbeResult(ok=True, has_write=True, is_superuser=True))
+                            lambda cfg, pw, ident=None, ssh_keys=None: ProbeResult(ok=True, has_write=True, is_superuser=True))
         cfg, path = empty_config
         with pytest.raises(ConnectionAdminError, match="超级用户"):
             self._upsert(ConnectionManager(cfg, path))
@@ -150,7 +150,7 @@ class TestPrivilegeGate:
         from dbmcp.probe import ProbeResult
         called = []
         monkeypatch.setattr("dbmcp.probe.probe_connection",
-                            lambda cfg, pw, ident=None: called.append(1) or ProbeResult(ok=True, has_write=True))
+                            lambda cfg, pw, ident=None, ssh_keys=None: called.append(1) or ProbeResult(ok=True, has_write=True))
         cfg, path = empty_config
         self._upsert(ConnectionManager(cfg, path), force_privileged=True)
         assert called == []  # 强制时根本不探测
@@ -159,7 +159,7 @@ class TestPrivilegeGate:
     def test_unreachable_blocked(self, empty_config, fake_keyring, monkeypatch):
         from dbmcp.probe import ProbeResult
         monkeypatch.setattr("dbmcp.probe.probe_connection",
-                            lambda cfg, pw, ident=None: ProbeResult(ok=False, message="连接超时"))
+                            lambda cfg, pw, ident=None, ssh_keys=None: ProbeResult(ok=False, message="连接超时"))
         cfg, path = empty_config
         with pytest.raises(ConnectionAdminError, match="无法连接"):
             self._upsert(ConnectionManager(cfg, path))
@@ -287,6 +287,82 @@ class TestSshIdentities:
         cfg, path = empty_config
         with pytest.raises(ConnectionAdminError, match="不存在"):
             ConnectionManager(cfg, path).upsert_identity("id1", "/no/such/key")
+
+
+class TestSshKeys:
+    """私钥库：名字 → 路径，跳板与 SSH 配置按名字引用。"""
+
+    _CONN = dict(engine="mysql", environment="dev", host="h", port=3306, database="d",
+                 user="u", password="p", writer_user=None, writer_password=None,
+                 ssh_options_extra=[], max_rows=500, mask_columns=[], force_privileged=True)
+
+    def _key(self, tmp_path, name="k"):
+        key = tmp_path / name
+        key.write_text("KEY")
+        key.chmod(0o600)
+        return str(key)
+
+    def test_upsert_persists_and_validates(self, empty_config, tmp_path):
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        mgr.upsert_key("work", self._key(tmp_path))
+        assert load_config(path).ssh_keys == {"work": str(tmp_path / "k")}
+        with pytest.raises(ConnectionAdminError, match="不存在"):
+            mgr.upsert_key("bad", "/no/such/key")
+        with pytest.raises(ConnectionAdminError, match="不能为空"):
+            mgr.upsert_key("", self._key(tmp_path))
+
+    @pytest.mark.parametrize("name", ["__path__", "__new__", "__x"])
+    def test_reserved_names_rejected(self, empty_config, tmp_path, name):
+        # 和连接表单私钥下拉的特殊选项同名会让引用在保存时被丢掉，入库前就要拦
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        with pytest.raises(ConnectionAdminError, match="系统保留"):
+            mgr.upsert_key(name, self._key(tmp_path))
+        assert load_config(path).ssh_keys == {}
+
+    def test_hop_and_identity_reference_key(self, empty_config, fake_keyring, tmp_path):
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        mgr.upsert_key("work", self._key(tmp_path))
+        mgr.upsert_identity("bastion", None, host="b", key="work")
+        assert cfg.ssh_identities["bastion"].key == "work"
+        assert cfg.ssh_identities["bastion"].key_path is None
+        mgr.upsert("local", "db1", jump_hosts=[{"host": "b2", "key": "work"}], **self._CONN)
+        assert load_config(path).get_connection("local", "db1").jump_hosts[0].key == "work"
+
+    def test_unknown_key_reference_rejected(self, empty_config, fake_keyring):
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        with pytest.raises(ConnectionAdminError, match="私钥 'ghost' 不存在"):
+            mgr.upsert("local", "db1", jump_hosts=[{"host": "b", "key": "ghost"}], **self._CONN)
+        with pytest.raises(ConnectionAdminError, match="私钥 'ghost' 不存在"):
+            mgr.upsert_identity("bastion", None, host="b", key="ghost")
+        with pytest.raises(ConnectionAdminError, match="请选择私钥"):
+            mgr.upsert_identity("bastion", None, host="b")
+
+    def test_delete_blocked_when_referenced(self, empty_config, fake_keyring, tmp_path):
+        from dbmcp.connections import connections_using_key, key_referers
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        mgr.upsert_key("work", self._key(tmp_path))
+        mgr.upsert_identity("bastion", None, host="b", key="work")
+        mgr.upsert("local", "direct", jump_hosts=[{"host": "b2", "key": "work"}], **self._CONN)
+        mgr.upsert("local", "via", jump_hosts=[{"identity": "bastion"}], **self._CONN)
+        assert key_referers(cfg, "work") == ["local/direct", "SSH 配置 bastion"]
+        # 换钥要重建隧道的连接：直接引用的 + 经 SSH 配置间接引用的
+        assert connections_using_key(cfg, "work") == ["local/direct", "local/via"]
+        with pytest.raises(ConnectionAdminError, match="引用"):
+            mgr.delete_key("work")
+
+    def test_delete_ok_when_unreferenced(self, empty_config, tmp_path):
+        cfg, path = empty_config
+        mgr = ConnectionManager(cfg, path)
+        mgr.upsert_key("work", self._key(tmp_path))
+        mgr.delete_key("work")
+        assert load_config(path).ssh_keys == {}
+        with pytest.raises(ConnectionAdminError, match="不存在"):
+            mgr.delete_key("work")
 
 
 class TestDelete:

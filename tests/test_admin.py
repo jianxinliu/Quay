@@ -453,7 +453,7 @@ class TestSshIdentitiesAndHops:
         assert "prod-bastion" in svc.config.ssh_identities
         # SSH 配置 tab 展示它
         page = tc.get("/admin/settings?tab=ssh")
-        assert "prod-bastion" in page.text and "SSH 配置库" in page.text
+        assert "prod-bastion" in page.text and "SSH 配置" in page.text
         # 建一个多跳连接：第一跳引用证书，第二跳内联 key
         # httpx 用「列表值」表示重复表单键 → 平行数组按行对齐
         r = tc.post("/admin/connections/save", data={
@@ -510,6 +510,52 @@ class TestSshIdentitiesAndHops:
         tc.post("/admin/ssh-identities/save", data={"name": "id1", "key_path": key})
         r = tc.post("/admin/ssh-identities/delete", data={"name": "id1"}, follow_redirects=False)
         assert r.status_code == 303 and "id1" not in svc.config.ssh_identities
+
+    def test_key_library_and_hop_key_select(self, ssh_client):
+        """私钥库：SSH 页增删、连接弹窗就地新增（JSON）、跳板行按名字引用并写回 YAML。"""
+        tc, svc, key, cfg_path = ssh_client
+        r = tc.post("/admin/ssh-keys/save", data={"name": "work", "path": key},
+                    follow_redirects=False)
+        assert r.status_code == 303 and svc.config.ssh_keys == {"work": key}
+        # 连接弹窗里就地新增走 JSON
+        r = tc.post("/admin/ssh-keys/save", data={"name": "w2", "path": key},
+                    headers={"Accept": "application/json"})
+        assert r.json() == {"ok": True, "name": "w2"}
+        r = tc.post("/admin/ssh-keys/save", data={"name": "bad", "path": "/no/such/key"},
+                    headers={"Accept": "application/json"})
+        assert r.status_code == 400 and "不存在" in r.json()["error"]
+        # SSH 配置引用私钥
+        r = tc.post("/admin/ssh-identities/save",
+                    data={"name": "bastion", "host": "jump", "key": "work"},
+                    follow_redirects=False)
+        assert r.status_code == 303 and svc.config.ssh_identities["bastion"].key == "work"
+        # 三跳：选私钥 / 保留旧路径（__path__）/「＋ 新增私钥…」占位不会被当成名字保存
+        r = tc.post("/admin/connections/save", data={
+            "project": "local", "connection": "db1", "engine": "mysql",
+            "environment": "dev", "host": "h", "port": "3306", "database": "d",
+            "user": "u", "password": "p", "force_privileged": "1",
+            "hop_host": ["", "b2", "b3"], "hop_user": ["", "", ""], "hop_port": ["", "", ""],
+            "hop_identity": ["bastion", "", ""],
+            "hop_key": ["w2", "__path__", "__new__"], "hop_key_path": ["", key, ""],
+            "ssh_options_extra": "", "max_rows": "500", "mask_columns": "",
+        }, follow_redirects=False)
+        assert r.status_code == 303, r.text
+        hops = svc.config.get_connection("local", "db1").jump_hosts
+        assert (hops[0].identity, hops[0].key) == ("bastion", "w2")
+        assert hops[1].key is None and hops[1].key_path == key
+        assert hops[2].key is None and hops[2].key_path is None
+        assert "ssh_keys" in cfg_path.read_text() and "key: w2" in cfg_path.read_text()
+        # 编辑表单回填：第一跳选中 w2，第二跳保留「路径」选项
+        form = tc.get("/admin/settings?tab=connections&edit=local/db1").text
+        assert "<option value='w2' selected>" in form and "value='__path__' selected" in form
+        # SSH 页列出私钥与引用者；被引用的私钥拒删
+        page = tc.get("/admin/settings?tab=ssh").text
+        assert "local/db1" in page and "SSH 配置 bastion" in page
+        r = tc.post("/admin/ssh-keys/delete", data={"name": "work"}, follow_redirects=False)
+        assert r.status_code == 400 and "引用" in r.text
+        tc.post("/admin/ssh-keys/save", data={"name": "spare", "path": key})
+        r = tc.post("/admin/ssh-keys/delete", data={"name": "spare"}, follow_redirects=False)
+        assert r.status_code == 303 and "spare" not in svc.config.ssh_keys
 
     def test_bad_key_path_shows_error(self, ssh_client):
         tc, svc, key, cfg_path = ssh_client

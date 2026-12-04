@@ -286,6 +286,8 @@ class DbmService:
         # 让引擎池能解析每跳的 SSH 证书引用（同一 dict，连接管理原地增删即时可见）
         self.pool.identities = self.config.ssh_identities
         self.redis_pool.identities = self.config.ssh_identities
+        self.pool.ssh_keys = self.config.ssh_keys
+        self.redis_pool.ssh_keys = self.config.ssh_keys
         self.approvals = approvals
         # 通知抽象：默认 Noop（safe default，测试与库使用都不会真发通知）；
         # serve 入口注入 NotifierRouter（内推 + 用户配置的外部渠道，动态跟随设置）。
@@ -4088,14 +4090,16 @@ class DbmService:
         return dict(self.config.ssh_identities)
 
     def upsert_ssh_identity(
-        self, name: str, key_path: str, known_hosts_path: str | None, caller: CallerInfo,
+        self, name: str, key_path: str | None, known_hosts_path: str | None, caller: CallerInfo,
         host: str | None = None, user: str | None = None, port: str | int | None = None,
+        key: str | None = None,
     ) -> None:
         from .connections import ConnectionManager
 
         mgr = ConnectionManager(self.config, self._require_config_path())
         referers = mgr.identity_referers(name)
-        mgr.upsert_identity(name, key_path, known_hosts_path, host=host, user=user, port=port)
+        mgr.upsert_identity(name, key_path, known_hosts_path, host=host, user=user, port=port,
+                            key=key)
         # 证书变更影响引用它的连接的隧道：回收让下次用新证书重建
         for ref in referers:
             proj, conn = ref.split("/", 1)
@@ -4113,6 +4117,31 @@ class DbmService:
         self.store.record(AuditRecord(
             project="admin", connection=name, tool="delete_ssh_identity", status="ok",
             agent=caller.agent, session_id=caller.session_id, detail="已删除 SSH 配置"))
+
+    # ---------- 私钥库 ----------
+
+    def upsert_ssh_key(self, name: str, path: str, caller: CallerInfo) -> None:
+        from .connections import ConnectionManager, connections_using_key
+
+        mgr = ConnectionManager(self.config, self._require_config_path())
+        mgr.upsert_key(name, path)
+        # 换了路径：直接或经 SSH 配置用到这把钥的连接回收隧道，下次用新钥重建
+        for ref in connections_using_key(self.config, name):
+            proj, conn = ref.split("/", 1)
+            self.pool.dispose_connection(proj, conn)
+            self.redis_pool.dispose_connection(proj, conn)
+        self.store.record(AuditRecord(
+            project="admin", connection=name, tool="upsert_ssh_key", status="ok",
+            agent=caller.agent, session_id=caller.session_id, detail="已保存私钥"))
+
+    def delete_ssh_key(self, name: str, caller: CallerInfo) -> None:
+        from .connections import ConnectionManager
+
+        mgr = ConnectionManager(self.config, self._require_config_path())
+        mgr.delete_key(name)
+        self.store.record(AuditRecord(
+            project="admin", connection=name, tool="delete_ssh_key", status="ok",
+            agent=caller.agent, session_id=caller.session_id, detail="已删除私钥"))
 
     def probe_connection_fields(self, fields: dict, existing_password: str | None = None):
         """用表单值临时探测连通性与账号权限（测试按钮）。不保存、不入池。"""
@@ -4134,7 +4163,7 @@ class DbmService:
             ssh_options=fields.get("ssh_options", []),
             policy=Policy(max_rows=fields.get("max_rows", 500)),
         )
-        return probe_connection(cfg, None, self.config.ssh_identities)
+        return probe_connection(cfg, None, self.config.ssh_identities, self.config.ssh_keys)
 
     def probe_ssh_fields(self, fields: dict):
         """用表单值只测 SSH 跳板链是否可建隧道。"""
@@ -4149,7 +4178,7 @@ class DbmService:
             password="plain://_", jump_hosts=fields.get("jump_hosts", []),
             ssh_options=fields.get("ssh_options", []),
         )
-        return probe_ssh(cfg, self.config.ssh_identities)
+        return probe_ssh(cfg, self.config.ssh_identities, self.config.ssh_keys)
 
     def delete_connection(self, project: str, connection: str, caller: CallerInfo) -> None:
         from .connections import ConnectionManager
