@@ -43,6 +43,7 @@ class ProbeResult:
 def probe_connection(
     cfg: ConnectionConfig, password_plain: str | None,
     identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> ProbeResult:
     """临时建 reader 连接，测连通 + 判定权限。password_plain 为明文（表单未保存）。"""
     probe_cfg = cfg.model_copy(update={
@@ -52,14 +53,16 @@ def probe_connection(
     if cfg.engine == "redis":
         from . import redis_engine
         try:
-            pooled = redis_engine.build_probe_client(probe_cfg)  # 内部已 PING
+            pooled = redis_engine.build_probe_client(  # 内部已 PING
+                probe_cfg, identities=identities, ssh_keys=ssh_keys)
             pooled.dispose()
         except Exception as e:
             return ProbeResult(ok=False, message=f"连接失败：{_clean(e)}")
         return ProbeResult(ok=True, message="连接成功（Redis 无账号权限模型）")
 
     try:
-        pooled = engines.build_probe_engine(probe_cfg, role="reader", identities=identities)
+        pooled = engines.build_probe_engine(probe_cfg, role="reader", identities=identities,
+                                            ssh_keys=ssh_keys)
     except Exception as e:
         return ProbeResult(ok=False, message=f"连接失败：{_clean(e)}")
 
@@ -116,7 +119,8 @@ def _probe_postgres(conn, user: str) -> ProbeResult:  # noqa: ANN001
 
 
 def probe_ssh(
-    cfg: ConnectionConfig, identities: dict[str, SshIdentity] | None = None
+    cfg: ConnectionConfig, identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> ProbeResult:
     """只建 SSH 隧道验证跳板链（不连数据库）。"""
     if not cfg.jump_hosts:
@@ -128,7 +132,7 @@ def probe_ssh(
     tunnel: SSHTunnel | None = None
     try:
         tunnel = open_tunnel(cfg.host or "", cfg.port or default_port,
-                             cfg.jump_hosts, cfg.ssh_options, identities)
+                             cfg.jump_hosts, cfg.ssh_options, identities, ssh_keys)
         return ProbeResult(ok=True, message=f"SSH 隧道建立成功（跳板链 {chain}）")
     except TunnelError as e:
         return ProbeResult(ok=False, message=_clean(e))

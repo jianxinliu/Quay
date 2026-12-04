@@ -2,6 +2,15 @@
 
 每一项功能做完时记下的实现细节、验证方式与有意没做的部分，按时间倒序。用户可见的变更摘要见 `CHANGELOG.md`；这里保留细节供回溯。
 
+- [x] 私钥库 + 连接表单跳板链重做（2026-12-04，分支 `feat/conn-form-ssh-keys`）：
+  - **模型**：`AppConfig.ssh_keys: dict[str, str]`（名字 → 路径，只存路径）；`JumpHost.key`、`SshIdentity.key` 按名字引用。`SshIdentity.key_path` 改为可空，校验器要求 `key` / `key_path` 至少一个（旧配置全是 `key_path`，照常加载）。
+  - **解析优先级**（`tunnel.resolve_jump_hosts`）：跳板 `key` > 所引用 SSH 配置的私钥（`key` 或 `key_path`）> 跳板内联 `key_path`。名字查不到直接抛 `TunnelError`（默认拒绝）。`ssh_keys` 沿 `identities` 的路径透传：`EnginePool.ssh_keys` / `RedisPool.ssh_keys` 指向 `AppConfig.ssh_keys` 同一个 dict（原地增删即时生效），probe 与 service 的测试入口同样带上。
+  - **引用与回收**：`key_referers` 列出直接引用的连接和 SSH 配置，供拒删时提示；`connections_using_key` 额外包含经 SSH 配置间接引用的连接，换钥后回收这些连接的引擎与隧道。
+  - **表单平行数组**：跳板行的字段按 `hop_*` 平行数组提交，所以私钥框不能用 `disabled`（不随表单提交，后面各跳会错位）。私钥列现在是 `hop_key` 下拉，旁边固定带一个隐藏的 `hop_key_path`：下拉选 `__path__` 时保留旧路径，`__new__` 是「＋ 新增私钥…」占位，不会被当作名字保存。请求里完全没有 `hop_key`（老脚本直接 POST）时按旧规则使用内联路径。
+  - 顺手修复：`probe_connection` 的 Redis 分支此前没把 `identities` 传给 `build_probe_client`。
+  - 界面：测试结果弹层是 `.conn-actions`（sticky）内绝对定位的子元素，跟着操作条走。跳板示意图由前端 `renderHops()` 按 DOM 顺序生成，同时重排跳号。
+  - 测试：`test_tunnel.py::TestResolveJumpHosts` 新增 5 条（私钥库解析、SSH 配置引用私钥、跳板覆盖配置、名字不存在、配置必须有私钥）；`test_connections.py::TestSshKeys` 5 条；`test_admin.py::TestSshIdentitiesAndHops::test_key_library_and_hop_key_select` 走完整 HTTP 闭环（SSH 页增删、JSON 就地新增、三跳分别选名字 / 旧路径 / 新增占位，写回 YAML，编辑回填，拒删被引用的私钥）。浏览器在测试实例上实测：从「已在用的路径」收录私钥 → 连接弹窗就地新增并选中 → 测试 SSH 隧道成功 → 保存后 YAML 两跳都写成 `key:`。全量 1422 passed。
+
 - [x] 文件节点支持 Excel（2026-12-02，分支 `main`）：
   - DuckDB 读 xlsx 依赖 `excel` 扩展：`LOAD excel` 未安装时报 `IO Error: Extension "…/excel.duckdb_extension" not found`，需先 `INSTALL excel`（首次联网下载，之后是本地文件）。`_ensure_excel(con)` 先试 LOAD，失败再 INSTALL+LOAD，仍失败抛 `AnalysisError` 并带上原因（离线机器看得懂）。
   - **xlsx 必须物化成表**：分析工作区每次操作都是短连接，VIEW 里内嵌 `read_xlsx` 在未 LOAD 扩展的新连接上会直接失败。因此 xlsx 走 TABLE 分支，导入后查询不再依赖扩展。

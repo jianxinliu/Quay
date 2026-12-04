@@ -264,19 +264,90 @@
 .conn-modal-body input,.conn-modal-body select{padding:7px 10px;font-size:13px}
 /* 控件填满右列：设置页的 240px 上限是给那一页的窄列定的，弹窗里这列更宽 */
 .conn-modal-body .set-row .ctl input,.conn-modal-body .set-row .ctl select{max-width:none}
+.conn-modal-body .set-row.wide{grid-template-columns:1fr}
 .conn-modal-body .set-row.wide .ctl{width:auto}
 .conn-actions{position:sticky;bottom:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;
   padding:11px 0 14px;margin-top:2px;background:var(--surface);
   box-shadow:0 -10px 16px -12px rgba(15,20,27,.28)}
 .conn-actions .spacer{flex:1}
-#conn-test-result{margin:0 0 12px;padding:10px 14px;border-radius:9px;font-size:13.5px}
+/* 跳板链：顶部路径条 + 每跳一张卡片。卡片里先选 SSH 配置，再是主机/用户/端口一行，
+   内联私钥单独一行——原来五个控件挤在一行里换行错位，看不出哪几个属于同一跳。 */
+.hop-diagram{display:flex;align-items:flex-start;overflow-x:auto;padding:12px 12px 10px;margin-bottom:12px;
+  border:1px solid var(--line);border-radius:10px;background:var(--row-hover);scrollbar-width:thin}
+.hd-node{flex:none;width:128px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:2px}
+.hd-ic{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;margin-bottom:3px;
+  background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.hd-ic svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.hd-hop .hd-ic{color:var(--accent-ink);border-color:var(--accent-soft-2)}
+.hd-db .hd-ic{background:var(--accent-soft);border-color:var(--accent-soft-2);color:var(--accent-ink)}
+.hd-role{font-size:11.5px;color:var(--faint)}
+.hd-addr{font-family:var(--mono);font-size:12px;color:var(--text);max-width:100%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hd-sub{font-size:11px;color:var(--faint);line-height:1.3}
+.hd-link{flex:1 1 40px;min-width:40px;position:relative;height:34px;display:flex;align-items:center}
+.hd-link::before{content:"";flex:1;border-top:1.5px dashed var(--border)}
+.hd-link::after{content:"";border:5px solid transparent;border-left:7px solid var(--border);border-right:0}
+.hd-link span{position:absolute;left:50%;top:1px;transform:translateX(-50%);font-size:10.5px;
+  color:var(--muted);background:var(--row-hover);padding:0 4px;white-space:nowrap}
+/* 一跳一行，列头只出现一次 */
+.hop-head,.hop-row{display:grid;
+  grid-template-columns:22px minmax(0,1.1fr) minmax(0,1.2fr) 84px 58px minmax(0,1fr) 26px;
+  gap:6px;align-items:center}
+.hop-head{font-size:11.5px;color:var(--faint);margin-bottom:4px}
+.hop-head:has(+#hops:empty){display:none}
+#hops{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+#hops:empty{display:none}
+.hop-row input,.hop-row select{width:100%;min-width:0;max-width:none;padding:6px 9px}
+.hop-no{width:20px;height:20px;border-radius:50%;background:var(--chip);color:var(--muted);
+  font-size:11px;font-weight:600;display:grid;place-items:center}
+.hop-del{border:none;background:none;color:var(--faint);cursor:pointer;font-size:12px;
+  height:26px;border-radius:6px;line-height:1}
+.hop-del:hover{background:var(--danger-bg);color:var(--danger-ink)}
+/* 就地新增私钥：在跳板列表下方展开一行，不离开连接弹窗 */
+.newkey-bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px 28px;
+  padding:8px 10px;border:1px dashed var(--accent-soft-2);border-radius:9px;background:var(--accent-soft)}
+.newkey-bar[hidden]{display:none}
+.newkey-bar .nk-tt{font-size:12px;color:var(--accent-ink);font-weight:600;margin-right:2px}
+.newkey-bar input{width:auto;flex:0 1 160px;min-width:0;padding:6px 9px}
+.newkey-bar #nk-path{flex:1 1 220px}
+.newkey-bar .nk-err{flex-basis:100%;font-size:12px;color:var(--danger-ink)}
+.newkey-bar .nk-err:empty{display:none}
 
-/* 跳板行：一行一跳，跟随「引用配置 / 内联主机+私钥」两种形态 */
-#hops:empty+#hop-tpl+#add-hop{margin-top:0}
-.hop-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
-.hop-row input,.hop-row select{width:auto;min-width:120px}
+/* SSH 设置页：私钥 / SSH 配置两张表，各自下面一行就地新增 */
+.ssh-tbl td.acts{text-align:right}
+.ssh-tbl td:first-child code{white-space:nowrap}
+.ssh-suggest{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:12px;font-size:12.5px}
+.chip-btn{border:1px solid var(--border);background:var(--chip);color:var(--text);border-radius:999px;
+  padding:2px 10px;font-family:var(--mono);font-size:12px;cursor:pointer}
+.chip-btn:hover{background:var(--chip-hover)}
+.ssh-add{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px 0 14px}
+.ssh-add input,.ssh-add select{width:auto;flex:0 0 170px;min-width:0;max-width:none;padding:7px 10px}
+.ssh-add .grow{flex:1 1 200px}
+.ssh-add .w-user{flex-basis:100px} .ssh-add .w-port{flex-basis:72px}
+.hop-row.is-ref input::placeholder{font-style:italic}
 
-/* 连接表单「测试」结果框：颜色走语义 token，深浅主题各自成立 */
-.test-result{padding:10px 14px;border-radius:8px;font-size:14px;border:1px solid var(--border)}
-.test-result.ok{background:var(--ok-bg);border-color:var(--ok-border);color:var(--ok-ink)}
-.test-result.bad{background:var(--danger-bg);border-color:var(--danger-border);color:var(--danger-ink)}
+/* 测试结果弹层：钉在底部操作条正上方，跟着操作条走，不管表单滚到哪都看得见 */
+.conn-actions{z-index:2}
+.test-pop{position:absolute;left:0;right:0;bottom:calc(100% + 8px);display:flex;gap:12px;
+  align-items:flex-start;padding:12px 14px;border-radius:11px;border:1px solid var(--border);
+  background:var(--surface);color:var(--text);box-shadow:0 12px 32px -8px var(--shadow),0 2px 6px var(--shadow);
+  animation:tpIn .16s ease-out}
+.test-pop[hidden]{display:none}
+@keyframes tpIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.tp-icon{flex:none;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;
+  font-weight:700;font-size:14px;color:var(--on-solid);background:var(--faint)}
+.test-pop.ok{border-color:var(--ok-border)} .test-pop.ok .tp-icon{background:var(--approve)}
+.test-pop.bad{border-color:var(--danger-border)} .test-pop.bad .tp-icon{background:var(--reject)}
+.test-pop.warn{border-color:var(--warn-border)} .test-pop.warn .tp-icon{background:var(--st-warn)}
+.test-pop.busy .tp-icon{background:transparent}
+.tp-spin{width:18px;height:18px;border-radius:50%;border:2px solid var(--border);
+  border-top-color:var(--accent);animation:tpSpin .7s linear infinite}
+@keyframes tpSpin{to{transform:rotate(360deg)}}
+.tp-body{flex:1;min-width:0}
+.tp-title{font-weight:600;font-size:14px;line-height:26px}
+.test-pop.ok .tp-title{color:var(--ok-ink)} .test-pop.bad .tp-title{color:var(--danger-ink)}
+.tp-detail{margin-top:2px;font-size:12.5px;line-height:1.55;color:var(--muted);word-break:break-word;
+  max-height:160px;overflow:auto}
+.tp-close{flex:none;border:none;background:none;color:var(--faint);cursor:pointer;font-size:13px;
+  padding:4px 6px;border-radius:6px;line-height:1}
+.tp-close:hover{background:var(--chip);color:var(--text)}

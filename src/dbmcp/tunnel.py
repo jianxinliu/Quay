@@ -76,17 +76,28 @@ def _as_resolved_hop(h: "ResolvedHop | JumpHost | str") -> ResolvedHop:
                        key_path=h.key_path, known_hosts_path=h.known_hosts_path)
 
 
+def _key_from_library(name: str, ssh_keys: dict[str, str], who: str) -> str:
+    path = ssh_keys.get(name)
+    if path is None:
+        available = ", ".join(sorted(ssh_keys)) or "（空）"
+        raise TunnelError(f"{who}引用的私钥 {name!r} 不存在，可用私钥: {available}")
+    return path
+
+
 def resolve_jump_hosts(
     jump_hosts: list[JumpHost | str] | None,
     identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> list[ResolvedHop]:
-    """把 jump_hosts（含证书库引用）解析成 ResolvedHop 列表。
+    """把 jump_hosts（含 SSH 配置、私钥库引用）解析成 ResolvedHop 列表。
 
-    - identity 名字优先：在证书库里查不到即报错（默认拒绝，不静默降级）。
-    - 无 identity 时用内联 key_path / known_hosts_path。
+    - identity 引用的 SSH 配置查不到即报错（默认拒绝，不静默降级）；私钥库名字同理。
+    - 私钥优先级：跳板自己选的 key > SSH 配置的私钥（key 或 key_path）> 跳板内联 key_path。
+      跳板上显式选了私钥就是要覆盖配置，所以它排最前。
     - 兼容裸字符串跳板（"user@host:port"）。
     """
     identities = identities or {}
+    ssh_keys = ssh_keys or {}
     resolved: list[ResolvedHop] = []
     for jh in jump_hosts or []:
         if isinstance(jh, str):
@@ -102,12 +113,15 @@ def resolve_jump_hosts(
                     f"跳板 {jh.label()} 引用的 SSH 配置 {jh.identity!r} 不存在，"
                     f"可用配置: {available}"
                 )
-            key_path = ident.key_path
+            key_path = (_key_from_library(ident.key, ssh_keys, f"SSH 配置 {jh.identity!r} ")
+                        if ident.key else ident.key_path)
             known_hosts_path = ident.known_hosts_path
             # 跳板未指定的 host/user/port 从所引用的 SSH 配置继承
             host = jh.host or ident.host
             user = jh.user or ident.user
             port = jh.port or ident.port
+        if jh.key:
+            key_path = _key_from_library(jh.key, ssh_keys, f"跳板 {jh.label()} ")
         if not host:
             raise TunnelError(
                 f"跳板缺少 host：跳板本身与所引用的 SSH 配置 {jh.identity!r} 都未提供主机"
@@ -333,6 +347,7 @@ def open_tunnel(
     jump_hosts: list[JumpHost | str],
     ssh_options: list[str] | None = None,
     identities: dict[str, SshIdentity] | None = None,
+    ssh_keys: dict[str, str] | None = None,
 ) -> SSHTunnel:
-    hops = resolve_jump_hosts(jump_hosts, identities)
+    hops = resolve_jump_hosts(jump_hosts, identities, ssh_keys)
     return SSHTunnel(db_host, db_port, hops, ssh_options).start()

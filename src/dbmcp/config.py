@@ -32,14 +32,21 @@ class SshIdentity(BaseModel):
 
     只存路径引用，绝不存密钥文件内容。host/user/port 可选——跳板引用本配置时，
     跳板处未填的字段从这里继承（向后兼容：旧的只含 key_path 的配置，host/user/port 为 None，
-    此时跳板必须自己写 host）。
+    此时跳板必须自己写 host）。私钥二选一：key 引用私钥库里的名字，或 key_path 直接写路径。
     """
 
     host: str | None = None
     user: str | None = None
     port: int | None = None
-    key_path: str
+    key: str | None = None            # 引用 AppConfig.ssh_keys 的名字
+    key_path: str | None = None       # 或直接写私钥路径（旧配置都是这种）
     known_hosts_path: str | None = None
+
+    @model_validator(mode="after")
+    def _need_key(self) -> "SshIdentity":
+        if not self.key and not self.key_path:
+            raise ValueError("SSH 配置必须选一个私钥（key）或填私钥路径（key_path）")
+        return self
 
 
 def parse_hostspec(spec: str) -> dict[str, Any]:
@@ -73,7 +80,7 @@ def parse_hostspec(spec: str) -> dict[str, Any]:
 
 
 class JumpHost(BaseModel):
-    """一跳跳板。证书两种来源：identity（引用 ssh_identities 的名字）或内联 key_path。
+    """一跳跳板。私钥来源按优先级：key（私钥库名字）> identity 所引用 SSH 配置的私钥 > 内联 key_path。
 
     兼容旧配置：裸字符串 "user@host:port" 会被 before-validator 解析成本模型。
     """
@@ -82,7 +89,8 @@ class JumpHost(BaseModel):
     user: str | None = None
     port: int | None = None
     identity: str | None = None      # 引用 AppConfig.ssh_identities 的键名
-    key_path: str | None = None      # 或内联私钥路径（不引用证书库时）
+    key: str | None = None           # 引用 AppConfig.ssh_keys 的名字；优先于 SSH 配置里的私钥
+    key_path: str | None = None      # 或内联私钥路径（旧配置；界面已改为从私钥库选）
     known_hosts_path: str | None = None
 
     @model_validator(mode="before")
@@ -193,6 +201,8 @@ class AppConfig(BaseModel):
     projects: dict[str, ProjectConfig] = Field(default_factory=dict)
     # 可复用的 SSH 证书库（名字 → 证书）；只存路径引用。连接的 jump_hosts 用名字引用。
     ssh_identities: dict[str, SshIdentity] = Field(default_factory=dict)
+    # 私钥库（名字 → 私钥文件路径）。只存路径；跳板与 SSH 配置按名字引用，换钥只改这一处。
+    ssh_keys: dict[str, str] = Field(default_factory=dict)
 
     def get_connection(self, project: str, connection: str) -> ConnectionConfig:
         proj = self.projects.get(project)
