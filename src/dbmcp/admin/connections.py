@@ -520,9 +520,14 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
 
   // 测试按钮：用当前表单值探测，不保存。结果弹在操作条正上方——操作条钉在底部，
   // 弹层跟着它走，不管表单滚到哪都在视线里，不用再往上翻找结果框。
-  // 成功几秒后自动收起；失败一直留着，等用户读完报错自己关。
+  // 结果都会自动收起，失败的报错长、停得最久；鼠标停在弹层上时暂停计时，移开后重新计。
   var resultBox = document.getElementById('conn-test-result');
-  var popTimer = null;
+  var popTimer = null, popKind = '';
+  var POP_MS = {{ok: 5000, warn: 8000, bad: 10000}};
+  function armHide(){{
+    clearTimeout(popTimer);
+    if (POP_MS[popKind]) popTimer = setTimeout(hideResult, POP_MS[popKind]);
+  }}
   function hideResult(){{ resultBox.hidden = true; clearTimeout(popTimer); }}
   function showResult(kind, title, detail){{
     clearTimeout(popTimer);
@@ -536,9 +541,10 @@ def _connection_form(project: str, connection: str, cfg, identities: list[str], 
     resultBox.hidden = false;
     var c = resultBox.querySelector('.tp-close');
     if (c) c.addEventListener('click', hideResult);
-    if (kind === 'ok') popTimer = setTimeout(hideResult, 6000);
+    popKind = kind; armHide();
   }}
   resultBox.addEventListener('mouseenter', function(){{ clearTimeout(popTimer); }});
+  resultBox.addEventListener('mouseleave', function(){{ if (!resultBox.hidden) armHide(); }});
   document.addEventListener('keydown', function(e){{
     if (e.key === 'Escape' && !resultBox.hidden) {{ hideResult(); e.stopPropagation(); }}
   }}, true);
